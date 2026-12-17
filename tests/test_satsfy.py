@@ -162,7 +162,8 @@ class BuyerApiTests(unittest.TestCase):
     def test_paid_download_and_hash_check(self) -> None:
         status, invoice, _raw, _kind = self.request("POST", "/api/stems/1/invoice", b"")
         self.assertEqual(status, 201, invoice)
-        self.assertTrue(invoice["bolt11"].startswith("lnbcrt1"))
+        self.assertTrue(invoice["bolt11"].startswith("lnbcrt"))
+        self.assertEqual(satsfy.bolt11_amount_msat(invoice["bolt11"]), 200_000)
         status, waiting, _raw, _kind = self.request("GET", invoice["status_url"])
         self.assertEqual(waiting["status"], "unpaid")
         self.mark_paid(invoice["payment_hash"], "200000msat")
@@ -238,6 +239,137 @@ class CryptoPolicyTests(unittest.TestCase):
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("SHA-256", readme)
         self.assertIn("secp256k1", readme)
+
+
+class Bolt11Tests(unittest.TestCase):
+    def test_known_amounts(self) -> None:
+        self.assertEqual(satsfy.bolt11_amount_msat("lnbc10n1pexample"), 1_000)
+        self.assertEqual(satsfy.bolt11_amount_msat("lnbc1u1pexample"), 100_000)
+        self.assertEqual(satsfy.bolt11_amount_msat("lnbcrt2000n1" + "ab" * 32), 200_000)
+        self.assertEqual(satsfy.bolt11_amount_msat("lnbc2500u1pexample"), 250_000_000)
+        with self.assertRaises(satsfy.SatsfyError):
+            satsfy.bolt11_amount_msat("lnbc1qexample")
+
+
+class NodeFeeTests(unittest.TestCase):
+    def request(self, base: str, method: str, path: str, body: bytes | None = None) -> tuple[int, dict, bytes]:
+        req = urllib.request.Request(base + path, data=body, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                raw = response.read()
+                status = response.status
+                content_type = response.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            payload = json.loads(raw.decode()) if "json" in exc.headers.get("Content-Type", "") else {}
+            return exc.code, payload, raw
+        payload = json.loads(raw.decode()) if "json" in content_type else {}
+        return status, payload, raw
+
+    def start(self, db: Path, rpc: Path, fee: int):
+        args = satsfy.build_parser().parse_args([
+            "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+            "--network", "regtest", "--operator-fee", str(fee), "--operator-name", "Relay" if fee else "Host",
+            "node", "--port", "0",
+        ])
+        httpd = satsfy.make_server(args)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        return httpd, thread, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def stop(self, httpd, thread: threading.Thread) -> None:
+        httpd.shutdown()
+        thread.join(timeout=3)
+        httpd.server_close()
+
+    def test_operator_fee_stays_in_the_host_wallet_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "kick.wav"
+            write_wav(audio)
+            db, rpc = root / "host.sqlite3", root / "host.json"
+            code, output = run("--db", str(db), "--operator-fee", "5", "--operator-name", "Host", "add", str(audio), "--price", "200", "--owner", "Fibonaughti", "--splits", "Fibonaughti=70,Producer=30", "--publish")
+            self.assertEqual(code, 0, output)
+            httpd, thread, base = self.start(db, rpc, 5)
+            try:
+                status, invoice, _raw = self.request(base, "POST", "/api/stems/1/invoice", b"")
+                self.assertEqual(status, 201, invoice)
+                self.assertEqual(invoice["amount_sats"], 205)
+                self.assertEqual(satsfy.bolt11_amount_msat(invoice["bolt11"]), 205_000)
+                state = json.loads(rpc.read_text(encoding="utf-8"))
+                state["invoices"][0]["status"] = "paid"
+                state["invoices"][0]["amount_received_msat"] = 205_000
+                state["invoices"][0]["paid_at"] = int(time.time())
+                rpc.write_text(json.dumps(state), encoding="utf-8")
+                status, paid, _raw = self.request(base, "GET", invoice["status_url"])
+                self.assertEqual(paid["status"], "paid", paid)
+                code, credits = run("--db", str(db), "credits")
+                self.assertEqual(code, 0, credits)
+                self.assertIn("140 sats", credits)
+                self.assertIn("60 sats", credits)
+                code, fees = run("--db", str(db), "fees")
+                self.assertEqual(code, 0, fees)
+                self.assertIn("Hosting fees: 5 sats", fees)
+            finally:
+                self.stop(httpd, thread)
+
+    def test_relay_keeps_a_fee_and_pays_the_origin_invoice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "kick.wav"
+            write_wav(audio)
+            origin_db, origin_rpc = root / "origin.sqlite3", root / "origin.json"
+            relay_db, relay_rpc = root / "relay.sqlite3", root / "relay.json"
+            code, output = run("--db", str(origin_db), "add", str(audio), "--name", "Velvet Kick", "--price", "200", "--owner", "Fibonaughti", "--splits", "Fibonaughti=70,Producer=30", "--publish")
+            self.assertEqual(code, 0, output)
+            origin_httpd, origin_thread, origin_base = self.start(origin_db, origin_rpc, 0)
+            relay_httpd, relay_thread, relay_base = self.start(relay_db, relay_rpc, 7)
+            for base in (origin_base, relay_base):
+                ready = False
+                for _ in range(50):
+                    try:
+                        self.request(base, "GET", "/api/node")
+                        ready = True
+                        break
+                    except (urllib.error.URLError, TimeoutError):
+                        time.sleep(0.05)
+                self.assertTrue(ready, f"{base} did not start")
+            try:
+                code, output = run("--db", str(relay_db), "peer", "add", origin_base)
+                self.assertEqual(code, 0, output)
+                status, network, _raw = self.request(relay_base, "GET", "/api/network")
+                self.assertEqual(status, 200, network)
+                self.assertEqual(network["peers"][0]["stems"][0]["name"], "Velvet Kick")
+                status, invoice, _raw = self.request(relay_base, "POST", "/api/network/peers/1/stems/1/invoice", b"{}")
+                self.assertEqual(status, 201, invoice)
+                self.assertEqual(invoice["amount_sats"], 207)
+                self.assertEqual(invoice["operator_fee_sats"], 7)
+                state = json.loads(relay_rpc.read_text(encoding="utf-8"))
+                relay_invoice = next(row for row in state["invoices"] if row["payment_hash"] == invoice["payment_hash"])
+                relay_invoice["status"] = "paid"
+                relay_invoice["amount_received_msat"] = 207_000
+                relay_invoice["paid_at"] = int(time.time())
+                relay_rpc.write_text(json.dumps(state), encoding="utf-8")
+                status, paid, _raw = self.request(relay_base, "GET", invoice["status_url"])
+                self.assertEqual(paid.get("status"), "paid", paid)
+                self.assertEqual(paid.get("forward_status"), "paid", paid)
+                status, _payload, downloaded = self.request(relay_base, "GET", paid["download_url"])
+                self.assertEqual(status, 200)
+                self.assertEqual(downloaded, audio.read_bytes())
+                code, fees = run("--db", str(relay_db), "fees")
+                self.assertIn("Relay fees:   7 sats", fees)
+                code, credits = run("--db", str(origin_db), "credits")
+                self.assertIn("140 sats", credits)
+                self.assertIn("60 sats", credits)
+                pays = json.loads(relay_rpc.read_text(encoding="utf-8"))["pays"]
+                self.assertEqual(len(pays), 1)
+                self.assertEqual(pays[0]["amount_msat"], 200_000)
+                status, again, _raw = self.request(relay_base, "GET", invoice["status_url"])
+                self.assertEqual(again.get("forward_status"), "paid", again)
+                self.assertEqual(len(json.loads(relay_rpc.read_text(encoding="utf-8"))["pays"]), 1)
+            finally:
+                self.stop(relay_httpd, relay_thread)
+                self.stop(origin_httpd, origin_thread)
 
 
 if __name__ == "__main__":

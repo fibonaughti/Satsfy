@@ -23,6 +23,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 from urllib.parse import unquote, urlparse
 from datetime import datetime, timezone
@@ -87,6 +89,8 @@ def connect(db_path: Path) -> sqlite3.Connection:
         payment_hash TEXT NOT NULL UNIQUE,
         bolt11 TEXT NOT NULL,
         amount_msat INTEGER NOT NULL CHECK(amount_msat > 0),
+        operator_fee_msat INTEGER NOT NULL DEFAULT 0 CHECK(operator_fee_msat >= 0),
+        operator_name TEXT NOT NULL DEFAULT '',
         stream_id INTEGER REFERENCES streams(id) ON DELETE RESTRICT,
         chunk_index INTEGER,
         status TEXT NOT NULL CHECK(status IN ('unpaid','paid','expired')),
@@ -152,6 +156,44 @@ def connect(db_path: Path) -> sqlite3.Connection:
         created_at TEXT NOT NULL,
         handled_at TEXT
       );
+      CREATE TABLE IF NOT EXISTS peers (
+        id INTEGER PRIMARY KEY,
+        base_url TEXT NOT NULL UNIQUE,
+        added_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS relay_invoices (
+        id INTEGER PRIMARY KEY,
+        label TEXT NOT NULL UNIQUE,
+        payment_hash TEXT NOT NULL UNIQUE,
+        bolt11 TEXT NOT NULL,
+        amount_msat INTEGER NOT NULL CHECK(amount_msat > 0),
+        fee_msat INTEGER NOT NULL CHECK(fee_msat >= 0),
+        operator_name TEXT NOT NULL,
+        origin_url TEXT NOT NULL,
+        origin_stem_id INTEGER NOT NULL,
+        origin_bolt11 TEXT NOT NULL,
+        origin_payment_hash TEXT NOT NULL,
+        origin_amount_msat INTEGER NOT NULL CHECK(origin_amount_msat > 0),
+        origin_status_url TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('unpaid','paid','expired')),
+        forward_status TEXT NOT NULL CHECK(forward_status IN ('pending','paid','failed')),
+        forward_detail TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        paid_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS node_fees (
+        id INTEGER PRIMARY KEY,
+        relay_invoice_id INTEGER NOT NULL UNIQUE REFERENCES relay_invoices(id) ON DELETE CASCADE,
+        recipient TEXT NOT NULL,
+        amount_msat INTEGER NOT NULL CHECK(amount_msat >= 0),
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS relay_downloads (
+        token_hash TEXT PRIMARY KEY,
+        relay_invoice_id INTEGER NOT NULL REFERENCES relay_invoices(id) ON DELETE CASCADE,
+        expires_at INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
     """)
     # Upgrade databases created by earlier Satsfy builds.
     columns = {row[1] for row in db.execute("PRAGMA table_info(stems)")}
@@ -164,6 +206,10 @@ def connect(db_path: Path) -> sqlite3.Connection:
         db.execute("ALTER TABLE invoices ADD COLUMN stream_id INTEGER")
     if "chunk_index" not in invoice_columns:
         db.execute("ALTER TABLE invoices ADD COLUMN chunk_index INTEGER")
+    if "operator_fee_msat" not in invoice_columns:
+        db.execute("ALTER TABLE invoices ADD COLUMN operator_fee_msat INTEGER NOT NULL DEFAULT 0")
+    if "operator_name" not in invoice_columns:
+        db.execute("ALTER TABLE invoices ADD COLUMN operator_name TEXT NOT NULL DEFAULT ''")
     session_columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
     if "access_hash" not in session_columns:
         db.execute("ALTER TABLE sessions ADD COLUMN access_hash TEXT")
@@ -317,7 +363,7 @@ def command_publish(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     print(f"Stem #{args.id} ({stem['name']}) {state}.")
 
 
-def cln_call(cli: str, rpc_file: str, method: str, params: list[str], network: str | None) -> dict[str, Any]:
+def cln_call(cli: str, rpc_file: str, method: str, params: list[str], network: str | None, timeout: int = 30) -> dict[str, Any]:
     if not rpc_file:
         raise SatsfyError("Set LIGHTNING_RPC or pass --rpc-file to connect Core Lightning.")
     if not shutil.which(cli) and not Path(cli).is_file():
@@ -327,7 +373,7 @@ def cln_call(cli: str, rpc_file: str, method: str, params: list[str], network: s
         cmd += [f"--{network}"]
     cmd += [method, *params]
     try:
-        result = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise SatsfyError(f"Core Lightning RPC failed: {e}") from e
     if result.returncode:
@@ -342,30 +388,97 @@ def cln_call(cli: str, rpc_file: str, method: str, params: list[str], network: s
     return obj
 
 
+BOLT11_AMOUNT = re.compile(r"^ln[a-z]+(\d+)([munp])?1", re.IGNORECASE)
+MAX_RELAY_BYTES = 64 * 1024 * 1024
+
+
+def bolt11_amount_msat(bolt11: str) -> int:
+    """Read the amount from a BOLT11 human-readable part. Refuse amountless invoices."""
+    if not isinstance(bolt11, str) or len(bolt11) > 2048 or not bolt11.lower().startswith("ln"):
+        raise SatsfyError("Refusing to pay a value that is not a BOLT11 invoice.")
+    match = BOLT11_AMOUNT.match(bolt11.strip())
+    if not match:
+        raise SatsfyError("Refusing to pay a BOLT11 invoice with no amount.")
+    number = int(match.group(1))
+    unit = match.group(2).lower() if match.group(2) else None
+    if unit == "p":
+        if number % 10:
+            raise SatsfyError("Invoice amount is not a whole number of millisatoshis.")
+        amount = number // 10
+    elif unit is None:
+        amount = number * 100_000_000_000
+    else:
+        amount = number * {"m": 100_000_000, "u": 100_000, "n": 100}[unit]
+    if amount <= 0:
+        raise SatsfyError("Refusing to pay a zero-amount invoice.")
+    return amount
+
+
+def operator_fee_sats(args: argparse.Namespace) -> int:
+    fee = getattr(args, "operator_fee", 0)
+    if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0 or fee > 1_000_000:
+        raise SatsfyError("Operator fee must be from 0 to 1,000,000 sats.")
+    return fee
+
+
+def operator_name(args: argparse.Namespace) -> str:
+    name = str(getattr(args, "operator_name", "Node") or "Node").strip()
+    if not name or len(name) > 80:
+        raise SatsfyError("Operator name must be 1–80 characters.")
+    return name
+
+
+def public_stem(row: sqlite3.Row, fee: int) -> dict[str, Any]:
+    data = dict(row)
+    data["operator_fee_sats"] = fee
+    data["total_sats"] = int(data["price_sats"]) + fee
+    return data
+
+
+def checked_invoice(invoice: dict[str, Any], total_sats: int) -> tuple[str, str]:
+    try:
+        bolt11 = invoice["bolt11"]
+        payment_hash = str(invoice["payment_hash"]).lower()
+    except KeyError as exc:
+        raise SatsfyError("Core Lightning invoice response did not include bolt11 and payment_hash.") from exc
+    if not isinstance(bolt11, str) or not re.fullmatch(r"[0-9a-f]{64}", payment_hash):
+        raise SatsfyError("Core Lightning invoice response did not include bolt11 and payment_hash.")
+    if bolt11_amount_msat(bolt11) != total_sats * 1000:
+        raise SatsfyError("Lightning invoice amount does not match the requested number of sats.")
+    return bolt11, payment_hash
+
+
+def create_stem_invoice(db: sqlite3.Connection, args: argparse.Namespace, stem: sqlite3.Row, expiry: int) -> dict[str, Any]:
+    """Create one BOLT11 invoice for the stem price plus this node's fee."""
+    fee = operator_fee_sats(args)
+    total = int(stem["price_sats"]) + fee
+    label = f"satsfy_{stem['id']}_{uuid.uuid4().hex[:16]}"
+    description = f"Satsfy stem #{stem['id']}: {stem['name']}"[:120]
+    invoice = cln_call(args.lightning_cli, args.rpc_file, "invoice",
+                       [f"amount_msat={total}sat", f"label={label}", f"description={description}", f"expiry={expiry}"], args.network)
+    bolt11, payment_hash = checked_invoice(invoice, total)
+    name = operator_name(args)
+    with db:
+        cur = db.execute(
+            "INSERT INTO invoices(stem_id,label,payment_hash,bolt11,amount_msat,operator_fee_msat,operator_name,status,created_at) VALUES(?,?,?,?,?,?,?,'unpaid',?)",
+            (stem["id"], label, payment_hash, bolt11, total * 1000, fee * 1000, name, now()),
+        )
+        snapshot_invoice_splits(db, int(cur.lastrowid), stem["id"])
+    return {"stem_id": int(stem["id"]), "stem_price_sats": int(stem["price_sats"]), "operator_fee_sats": fee,
+            "amount_sats": total, "bolt11": bolt11, "payment_hash": payment_hash, "status_url": f"/api/invoices/{payment_hash}"}
+
+
 def command_invoice(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     if args.expiry < 60:
         raise SatsfyError("Invoice expiry must be at least 60 seconds.")
     stem = get_stem(db, args.id)
     require_valid_splits(db, stem['id'])
-    label = f"satsfy_{stem['id']}_{uuid.uuid4().hex[:16]}"
-    description = f"Satsfy stem #{stem['id']}: {stem['name']}"[:120]
-    invoice = cln_call(args.lightning_cli, args.rpc_file, "invoice",
-                       [f"amount_msat={stem['price_sats']}sat", f"label={label}", f"description={description}", f"expiry={args.expiry}"], args.network)
-    try:
-        bolt11 = invoice["bolt11"]
-        payment_hash = str(invoice["payment_hash"]).lower()
-    except KeyError as e:
-        raise SatsfyError("Core Lightning invoice response did not include bolt11 and payment_hash.") from e
-    if not isinstance(bolt11, str) or not re.fullmatch(r"[0-9a-f]{64}", payment_hash):
-        raise SatsfyError("Core Lightning invoice response did not include bolt11 and payment_hash.")
-    with db:
-        cur = db.execute("INSERT INTO invoices(stem_id,label,payment_hash,bolt11,amount_msat,status,created_at) VALUES(?,?,?,?,?,'unpaid',?)",
-                         (stem['id'], label, payment_hash, bolt11, stem['price_sats'] * 1000, now()))
-        snapshot_invoice_splits(db, int(cur.lastrowid), stem['id'])
-    print(f"Invoice created for {stem['price_sats']} sats (stem #{stem['id']}).")
-    print(f"Payment hash: {payment_hash}")
-    print(f"BOLT11: {bolt11}")
-    print("This is a normal single-payment invoice, not a hold invoice or per-chunk stream.")
+    created = create_stem_invoice(db, args, stem, args.expiry)
+    print(f"Invoice created for {created['amount_sats']} sats (stem {created['stem_price_sats']} + node fee {created['operator_fee_sats']}).")
+    print(f"Payment hash: {created['payment_hash']}")
+    print(f"BOLT11: {created['bolt11']}")
+    print("The node fee is included in this invoice and arrives in this Lightning wallet.")
+    print("Collaborator shares stay in the local ledger until a separate payout exists.")
 
 
 def split_msats(total: int, shares: list[sqlite3.Row]) -> list[int]:
@@ -450,7 +563,10 @@ def record_paid_invoice(db: sqlite3.Connection, local: sqlite3.Row, remote: dict
         shares = db.execute("SELECT * FROM splits WHERE stem_id=? ORDER BY ordinal", (local['stem_id'],)).fetchall()
     if not shares or sum(x['basis_points'] for x in shares) != 10000:
         raise SatsfyError(f"Stem #{local['stem_id']} has invalid royalty split data; payment status not recorded.")
-    credits = split_msats(received, shares)
+    fee_msat = int(local["operator_fee_msat"] or 0) if "operator_fee_msat" in local.keys() else 0
+    if fee_msat < 0 or fee_msat > received:
+        raise SatsfyError(f"Paid amount for {local['label']} does not cover the node fee; payment status not recorded.")
+    credits = split_msats(received - fee_msat, shares)
     raw_paid = remote.get("paid_at", time.time())
     try:
         paid_at = datetime.fromtimestamp(int(raw_paid), timezone.utc).isoformat(timespec="seconds")
@@ -460,8 +576,14 @@ def record_paid_invoice(db: sqlite3.Connection, local: sqlite3.Row, remote: dict
         updated = db.execute("UPDATE invoices SET status='paid',paid_at=? WHERE id=? AND status='unpaid'", (paid_at, local['id'])).rowcount
         if updated:
             for share, amount in zip(shares, credits):
+                if amount <= 0:
+                    continue
                 db.execute("INSERT INTO royalty_credits(invoice_id,recipient,destination,amount_msat,created_at) VALUES(?,?,?,?,?)",
                            (local['id'], share['recipient'], share['destination'], amount, paid_at))
+            if fee_msat:
+                name = local["operator_name"] if "operator_name" in local.keys() and local["operator_name"] else "Node"
+                db.execute("INSERT INTO royalty_credits(invoice_id,recipient,destination,amount_msat,created_at) VALUES(?,?,?,?,?)",
+                           (local['id'], name, "this lightning node", fee_msat, paid_at))
     return bool(updated), received
 
 
@@ -540,13 +662,214 @@ def authorize_stream(db: sqlite3.Connection, authorization: str) -> tuple[sqlite
     return stream, token
 
 
+def peer_base(url: str) -> str:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise SatsfyError("Peer URL must be an http or https address without a password.")
+    if parsed.query or parsed.fragment:
+        raise SatsfyError("Peer URL must not include a query or fragment.")
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+def absolute_peer_url(base: str, url: str) -> str:
+    if url.startswith("https://") or url.startswith("http://"):
+        absolute = url
+    else:
+        absolute = base.rstrip("/") + "/" + url.lstrip("/")
+    base_parts = urlparse(base)
+    absolute_parts = urlparse(absolute)
+    if (absolute_parts.scheme, absolute_parts.netloc) != (base_parts.scheme, base_parts.netloc):
+        raise SatsfyError("Peer returned a link on a different host.")
+    return absolute
+
+
+def http_json(method: str, url: str, body: bytes | None = None, timeout: int = 10) -> dict[str, Any]:
+    request = urllib.request.Request(url, data=body, method=method, headers={"Accept": "application/json"})
+    if body is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        raise SatsfyError(f"Peer returned HTTP {exc.code}: {detail}") from exc
+    except (OSError, json.JSONDecodeError, TimeoutError) as exc:
+        raise SatsfyError(f"Peer request failed: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SatsfyError("Peer returned an unexpected response.")
+    return payload
+
+
+class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise SatsfyError("Peer download redirected. Refusing to follow it.")
+
+
+def fetch_peer_bytes(url: str) -> tuple[bytes, str]:
+    opener = urllib.request.build_opener(RefuseRedirect)
+    try:
+        response = opener.open(urllib.request.Request(url), timeout=60)
+    except SatsfyError:
+        raise
+    except (OSError, urllib.error.URLError) as exc:
+        raise SatsfyError(f"Could not fetch the paid file from the origin node: {exc}") from exc
+    with response:
+        data = response.read(MAX_RELAY_BYTES + 1)
+        content_type = response.headers.get("Content-Type", "application/octet-stream").split(";")[0].strip() or "application/octet-stream"
+    if len(data) > MAX_RELAY_BYTES:
+        raise SatsfyError("Origin file is too large to relay.")
+    if not data:
+        raise SatsfyError("Origin node returned an empty file.")
+    return data, content_type
+
+
+def forward_origin(db: sqlite3.Connection, args: argparse.Namespace, order: sqlite3.Row) -> None:
+    """Pay the origin invoice once. The operator fee stays on this node."""
+    expected = int(order["origin_amount_msat"])
+    if bolt11_amount_msat(order["origin_bolt11"]) != expected:
+        raise SatsfyError("Stored origin invoice amount does not match the BOLT11 amount. Refusing to pay it.")
+    label = f"satsfy_fwd_{order['id']}"
+    try:
+        result = cln_call(args.lightning_cli, args.rpc_file, "pay",
+                          [f"bolt11={order['origin_bolt11']}", f"label={label}", f"maxfee={int(order['fee_msat'])}msat", "retry_for=20"],
+                          args.network, timeout=40)
+    except SatsfyError as exc:
+        with db:
+            db.execute("UPDATE relay_invoices SET forward_status='failed', forward_detail=? WHERE id=? AND forward_status!='paid'", (str(exc)[:300], order["id"]))
+        raise
+    if result.get("status") != "complete":
+        with db:
+            db.execute("UPDATE relay_invoices SET forward_status='failed', forward_detail=? WHERE id=? AND forward_status!='paid'", ("Lightning pay did not complete.", order["id"]))
+        raise SatsfyError("Lightning pay to the origin node did not complete.")
+    if "amount_msat" in result:
+        sent = parse_msat(result.get("amount_msat"))
+        if sent != expected:
+            with db:
+                db.execute("UPDATE relay_invoices SET forward_status='failed', forward_detail=? WHERE id=? AND forward_status!='paid'",
+                           (f"Paid {sent} msat; expected {expected}.", order["id"]))
+            raise SatsfyError("Origin payment amount did not match the origin invoice.")
+    with db:
+        db.execute("UPDATE relay_invoices SET forward_status='paid', forward_detail='' WHERE id=?", (order["id"],))
+
+
+def settle_relay_invoice(db: sqlite3.Connection, args: argparse.Namespace, order: sqlite3.Row) -> dict[str, Any]:
+    response = cln_call(args.lightning_cli, args.rpc_file, "listinvoices", [f"label={order['label']}"], args.network)
+    matches = response.get("invoices", [])
+    if not matches or matches[0].get("payment_hash") != order["payment_hash"]:
+        raise SatsfyError("Relay invoice is missing from the configured Lightning node.")
+    remote = matches[0]
+    status = remote.get("status")
+    if status == "expired":
+        with db:
+            db.execute("UPDATE relay_invoices SET status='expired' WHERE id=? AND status='unpaid'", (order["id"],))
+        return {"status": "expired"}
+    if status != "paid":
+        return {"status": status if status in ("unpaid", "expired") else "unpaid"}
+    received = parse_msat(remote.get("amount_received_msat"))
+    if received < int(order["amount_msat"]):
+        raise SatsfyError("Paid amount is smaller than the relay invoice.")
+    paid_at = now()
+    with db:
+        db.execute("UPDATE relay_invoices SET status='paid', paid_at=COALESCE(paid_at, ?) WHERE id=?", (paid_at, order["id"]))
+        db.execute("INSERT INTO node_fees(relay_invoice_id,recipient,amount_msat,created_at) VALUES(?,?,?,?) ON CONFLICT(relay_invoice_id) DO NOTHING",
+                   (order["id"], order["operator_name"], order["fee_msat"], paid_at))
+    current = db.execute("SELECT * FROM relay_invoices WHERE id=?", (order["id"],)).fetchone()
+    if current["forward_status"] != "paid":
+        forward_origin(db, args, current)
+        current = db.execute("SELECT * FROM relay_invoices WHERE id=?", (order["id"],)).fetchone()
+    origin_status = http_json("GET", current["origin_status_url"])
+    download_url = origin_status.get("download_url")
+    if origin_status.get("status") != "paid" or not isinstance(download_url, str):
+        return {"status": "paid", "forward_status": current["forward_status"], "received_msat": received,
+                "error": "The origin node has not released the file yet."}
+    absolute_peer_url(current["origin_url"], download_url)
+    token = secrets_token()
+    expires = int(time.time()) + args.poll_expiry
+    with db:
+        db.execute("DELETE FROM relay_downloads WHERE expires_at < ?", (int(time.time()),))
+        db.execute("INSERT INTO relay_downloads(token_hash,relay_invoice_id,expires_at,created_at) VALUES(?,?,?,?)",
+                   (hashlib.sha256(token.encode()).hexdigest(), current["id"], expires, now()))
+    return {"status": "paid", "forward_status": "paid", "received_msat": received,
+            "operator_fee_sats": int(current["fee_msat"]) // 1000,
+            "download_url": f"/api/relay-downloads/{token}", "download_expires_at": expires}
+
+
+def create_relay_invoice(db: sqlite3.Connection, args: argparse.Namespace, peer: sqlite3.Row, stem_id: int) -> dict[str, Any]:
+    fee = operator_fee_sats(args)
+    if fee < 1:
+        raise SatsfyError("Set --operator-fee to at least 1 sat before relaying another node's sale.")
+    origin = http_json("POST", f"{peer['base_url']}/api/stems/{stem_id}/invoice", b"{}")
+    amount_sats = origin.get("amount_sats")
+    bolt11 = origin.get("bolt11")
+    payment_hash = str(origin.get("payment_hash", "")).lower()
+    status_url = origin.get("status_url")
+    if isinstance(amount_sats, bool) or not isinstance(amount_sats, int) or amount_sats < 1:
+        raise SatsfyError("Peer invoice did not include a price.")
+    if not isinstance(bolt11, str) or not isinstance(status_url, str) or not re.fullmatch(r"[0-9a-f]{64}", payment_hash):
+        raise SatsfyError("Peer invoice response was incomplete.")
+    if bolt11_amount_msat(bolt11) != amount_sats * 1000:
+        raise SatsfyError("Peer invoice amount does not match its BOLT11 invoice.")
+    origin_status = absolute_peer_url(peer["base_url"], status_url)
+    total = amount_sats + fee
+    label = f"satsfy_relay_{peer['id']}_{stem_id}_{uuid.uuid4().hex[:12]}"
+    invoice = cln_call(args.lightning_cli, args.rpc_file, "invoice",
+                       [f"amount_msat={total}sat", f"label={label}", f"description=Satsfy relay stem {stem_id}"[:120], f"expiry={args.invoice_expiry}"], args.network)
+    local_bolt11, local_hash = checked_invoice(invoice, total)
+    name = operator_name(args)
+    with db:
+        db.execute(
+            "INSERT INTO relay_invoices(label,payment_hash,bolt11,amount_msat,fee_msat,operator_name,origin_url,origin_stem_id,origin_bolt11,origin_payment_hash,origin_amount_msat,origin_status_url,status,forward_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unpaid','pending',?)",
+            (label, local_hash, local_bolt11, total * 1000, fee * 1000, name, peer["base_url"], stem_id, bolt11, payment_hash, amount_sats * 1000, origin_status, now()),
+        )
+    return {"origin": peer["base_url"], "origin_stem_id": stem_id, "stem_price_sats": amount_sats, "operator_fee_sats": fee,
+            "amount_sats": total, "bolt11": local_bolt11, "payment_hash": local_hash, "status_url": f"/api/invoices/{local_hash}"}
+
+
+def command_peer(args: argparse.Namespace, db: sqlite3.Connection) -> None:
+    if args.peer_command == "add":
+        base = peer_base(args.url)
+        try:
+            with db:
+                cur = db.execute("INSERT INTO peers(base_url, added_at) VALUES(?,?)", (base, now()))
+        except sqlite3.IntegrityError as exc:
+            raise SatsfyError(f"Peer already exists: {base}") from exc
+        print(f"Added peer #{cur.lastrowid}: {base}")
+        return
+    if args.peer_command == "list":
+        rows = db.execute("SELECT id,base_url,added_at FROM peers ORDER BY id").fetchall()
+        if not rows:
+            print("No peers yet. Add one with: satsfy peer add https://node.example")
+            return
+        for row in rows:
+            print(f"#{row['id']}  {row['base_url']}  added {row['added_at']}")
+        return
+    with db:
+        deleted = db.execute("DELETE FROM peers WHERE id=?", (args.id,)).rowcount
+    if not deleted:
+        raise SatsfyError(f"No peer with id {args.id}.")
+    print(f"Removed peer #{args.id}.")
+
+
+def command_fees(_args: argparse.Namespace, db: sqlite3.Connection) -> None:
+    hosted = db.execute("SELECT COALESCE(SUM(amount_msat),0) AS amount FROM royalty_credits WHERE destination='this lightning node'").fetchone()["amount"]
+    relayed = db.execute("SELECT COALESCE(SUM(amount_msat),0) AS amount FROM node_fees").fetchone()["amount"]
+    print(f"Hosting fees: {format_amount(int(hosted))}")
+    print(f"Relay fees:   {format_amount(int(relayed))}")
+    print(f"Total:        {format_amount(int(hosted) + int(relayed))}")
+    print("These are sats received by this Lightning node. Collaborator splits are not included.")
+
+
 def command_serve(args: argparse.Namespace, db: sqlite3.Connection) -> None:
+    fee = operator_fee_sats(args)
+    name = operator_name(args)
     httpd = make_server(args)
     host, port = httpd.server_address[:2]
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: server is bound to a non-loopback interface. Put it behind HTTPS and a firewall before public use.", file=sys.stderr)
-    print(f"Satsfy marketplace listening at http://{host}:{port}")
-    print("GET /api/stems · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
+    print(f"Satsfy node listening at http://{host}:{port}")
+    print(f"Operator fee: {fee} sats per sale, kept by {name} in this Lightning wallet.")
+    print("GET /api/node · GET /api/network · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
     print("Paid downloads are bearer links. Keep this server private or put it behind HTTPS/TLS.")
     try:
         httpd.serve_forever(poll_interval=0.5)
@@ -633,10 +956,36 @@ def make_server(args: argparse.Namespace):
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                if path == "/api/node":
+                    fee = operator_fee_sats(args)
+                    self.reply_json(200, {"software": "satsfy", "name": operator_name(args), "fee_sats": fee,
+                                          "network": args.network or "bitcoin"})
+                    return
+                if path == "/api/network":
+                    fee = operator_fee_sats(args)
+                    with database(db_path) as db2:
+                        local_rows = db2.execute("SELECT id,name,price_sats,sha256,license,owner FROM stems WHERE published=1 ORDER BY id").fetchall()
+                        peers = db2.execute("SELECT id,base_url FROM peers ORDER BY id").fetchall()
+                    peer_views = []
+                    for peer in peers:
+                        view: dict[str, Any] = {"id": peer["id"], "base_url": peer["base_url"], "stems": []}
+                        try:
+                            remote = http_json("GET", f"{peer['base_url']}/api/node")
+                            catalog = http_json("GET", f"{peer['base_url']}/api/stems")
+                            view["name"] = remote.get("name", "")
+                            view["fee_sats"] = remote.get("fee_sats", 0)
+                            view["stems"] = catalog.get("stems", []) if isinstance(catalog.get("stems"), list) else []
+                        except SatsfyError as exc:
+                            view["error"] = str(exc)
+                        peer_views.append(view)
+                    self.reply_json(200, {"node": {"name": operator_name(args), "fee_sats": fee},
+                                          "stems": [public_stem(row, fee) for row in local_rows], "peers": peer_views})
+                    return
                 if path == "/api/stems":
+                    fee = operator_fee_sats(args)
                     with database(db_path) as db2:
                         stems = db2.execute("SELECT id,name,price_sats,sha256,license,owner FROM stems WHERE published=1 ORDER BY id").fetchall()
-                    self.reply_json(200, {"stems": [dict(r) for r in stems]})
+                    self.reply_json(200, {"stems": [public_stem(row, fee) for row in stems]})
                     return
                 match = re.fullmatch(r"/api/stems/(\d+)", path)
                 if match:
@@ -644,7 +993,7 @@ def make_server(args: argparse.Namespace):
                         stem = db2.execute("SELECT id,name,price_sats,sha256,license,owner FROM stems WHERE id=? AND published=1", (int(match.group(1)),)).fetchone()
                     if not stem:
                         self.reply_json(404, {"error": "Stem not found."}); return
-                    self.reply_json(200, dict(stem)); return
+                    self.reply_json(200, public_stem(stem, operator_fee_sats(args))); return
                 if path == "/api/streams/status":
                     with database(db_path) as db2:
                         stream, _token = authorize_stream(db2, self.headers.get("Authorization", ""))
@@ -676,12 +1025,39 @@ def make_server(args: argparse.Namespace):
                         else:
                             self.reply_json(502, {"error": "Lightning node returned an unknown invoice status."})
                     return
+                match = re.fullmatch(r"/api/relay-downloads/([A-Za-z0-9_-]{32,64})", path)
+                if match:
+                    token_hash = hashlib.sha256(match.group(1).encode()).hexdigest()
+                    with database(db_path) as db2:
+                        grant = db2.execute(
+                            "SELECT d.expires_at,r.* FROM relay_downloads d JOIN relay_invoices r ON r.id=d.relay_invoice_id WHERE d.token_hash=?",
+                            (token_hash,),
+                        ).fetchone()
+                    if not grant or grant["expires_at"] < int(time.time()) or grant["forward_status"] != "paid":
+                        self.reply_json(403, {"error": "Relay download link is invalid or expired."}); return
+                    origin_status = http_json("GET", grant["origin_status_url"])
+                    origin_download = origin_status.get("download_url")
+                    if origin_status.get("status") != "paid" or not isinstance(origin_download, str):
+                        self.reply_json(409, {"error": "The origin node has not released the file."}); return
+                    data, content_type = fetch_peer_bytes(absolute_peer_url(grant["origin_url"], origin_download))
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 match = re.fullmatch(r"/api/invoices/([0-9a-fA-F]{64})", path)
                 if match:
                     with database(db_path) as db2:
                         local = db2.execute("SELECT * FROM invoices WHERE payment_hash=?", (match.group(1).lower(),)).fetchone()
                         if not local:
-                            self.reply_json(404, {"error": "Invoice not found."}); return
+                            order = db2.execute("SELECT * FROM relay_invoices WHERE payment_hash=?", (match.group(1).lower(),)).fetchone()
+                            if not order:
+                                self.reply_json(404, {"error": "Invoice not found."}); return
+                            self.reply_json(200, settle_relay_invoice(db2, args, order))
+                            return
                         remote = get_remote_invoice(args, local)
                         if not remote:
                             self.reply_json(404, {"error": "Invoice is missing from the configured Lightning node."}); return
@@ -870,6 +1246,21 @@ def make_server(args: argparse.Namespace):
                     self.reply_json(503, {"error": str(e)}); return
                 except (OSError, sqlite3.Error) as e:
                     self.reply_error(e); return
+            relay_match = re.fullmatch(r"/api/network/peers/(\d+)/stems/(\d+)/invoice", post_path)
+            if relay_match:
+                if self.limited():
+                    self.reply_json(429, {"error": "Invoice creation rate limit reached. Try again later."}); return
+                try:
+                    with database(db_path) as db2:
+                        peer = db2.execute("SELECT * FROM peers WHERE id=?", (int(relay_match.group(1)),)).fetchone()
+                        if not peer:
+                            self.reply_json(404, {"error": "Peer not found."}); return
+                        self.reply_json(201, create_relay_invoice(db2, args, peer, int(relay_match.group(2))))
+                except SatsfyError as exc:
+                    self.reply_json(503, {"error": str(exc)})
+                except (OSError, sqlite3.Error) as exc:
+                    self.reply_error(exc)
+                return
             match = re.fullmatch(r"/api/stems/(\d+)/invoice", post_path)
             if not match:
                 self.reply_json(404, {"error": "Not found."}); return
@@ -881,19 +1272,7 @@ def make_server(args: argparse.Namespace):
                     if not stem:
                         self.reply_json(404, {"error": "Stem not found."}); return
                     require_valid_splits(db2, stem['id'])
-                    label = f"satsfy_{stem['id']}_{uuid.uuid4().hex[:16]}"
-                    description = f"Satsfy stem #{stem['id']}: {stem['name']}"[:120]
-                    result = cln_call(args.lightning_cli, args.rpc_file, "invoice",
-                                      [f"amount_msat={stem['price_sats']}sat", f"label={label}", f"description={description}", f"expiry={args.invoice_expiry}"], args.network)
-                    bolt11, payment_hash = result.get("bolt11"), result.get("payment_hash")
-                    if not isinstance(bolt11, str) or not isinstance(payment_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", payment_hash):
-                        raise SatsfyError("Core Lightning returned an invalid invoice response.")
-                    with db2:
-                        cur = db2.execute("INSERT INTO invoices(stem_id,label,payment_hash,bolt11,amount_msat,status,created_at) VALUES(?,?,?,?,?,'unpaid',?)",
-                                          (stem['id'], label, payment_hash.lower(), bolt11, stem['price_sats'] * 1000, now()))
-                        snapshot_invoice_splits(db2, int(cur.lastrowid), stem['id'])
-                    self.reply_json(201, {"stem_id": stem['id'], "amount_sats": stem['price_sats'], "bolt11": bolt11,
-                                          "payment_hash": payment_hash.lower(), "status_url": f"/api/invoices/{payment_hash.lower()}"})
+                    self.reply_json(201, create_stem_invoice(db2, args, stem, args.invoice_expiry))
             except SatsfyError as e:
                 self.reply_json(503, {"error": str(e)})
             except (OSError, sqlite3.Error, KeyError) as e:
@@ -1124,6 +1503,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lightning-cli", default=os.environ.get("LIGHTNING_CLI", "lightning-cli"), help="Core Lightning CLI executable")
     p.add_argument("--rpc-file", default=os.environ.get("LIGHTNING_RPC", ""), help="Core Lightning RPC socket path (or set LIGHTNING_RPC)")
     p.add_argument("--network", choices=("bitcoin", "testnet", "testnet4", "signet", "regtest"), default=os.environ.get("LIGHTNING_NETWORK"), help="Optional Core Lightning network selector")
+    p.add_argument("--operator-fee", type=int, default=0, help="Sats this node adds to each sale and keeps in its Lightning wallet")
+    p.add_argument("--operator-name", default="Node", help="Name credited for the operator fee")
     sub = p.add_subparsers(dest="command", required=True)
     add = sub.add_parser("add", help="Add an audio stem to your local catalog")
     add.add_argument("path"); add.add_argument("--name"); add.add_argument("--price", type=int, required=True)
@@ -1185,12 +1566,26 @@ def build_parser() -> argparse.ArgumentParser:
         session_action.set_defaults(func=command_session_handle, action=action)
     session_end = sessions.add_parser("end", help="End an active production session")
     session_end.add_argument("session_id", type=int); session_end.set_defaults(func=command_session_handle, action="end")
-    serve = sub.add_parser("serve", help="Run a small buyer-facing catalog and paid-download API")
-    serve.add_argument("--host", default="127.0.0.1"); serve.add_argument("--port", type=int, default=8000)
-    serve.add_argument("--invoice-expiry", type=int, default=3600); serve.add_argument("--poll-expiry", type=int, default=3600)
-    serve.add_argument("--stream-chunk-seconds", type=int, default=10); serve.add_argument("--stream-chunk-price", type=int, default=10)
-    serve.add_argument("--rate-limit", type=int, default=12, help="Maximum invoice requests per client IP per minute")
-    serve.add_argument("--access-log", action="store_true"); serve.set_defaults(func=command_serve)
+    peer = sub.add_parser("peer", help="Remember another Satsfy node")
+    peer_commands = peer.add_subparsers(dest="peer_command", required=True)
+    peer_add = peer_commands.add_parser("add", help="Add a node by its http or https URL")
+    peer_add.add_argument("url"); peer_add.set_defaults(func=command_peer)
+    peer_list = peer_commands.add_parser("list", help="List remembered nodes"); peer_list.set_defaults(func=command_peer)
+    peer_remove = peer_commands.add_parser("remove", help="Forget a node")
+    peer_remove.add_argument("id", type=int); peer_remove.set_defaults(func=command_peer)
+    fees = sub.add_parser("fees", help="Show sats this node kept as operator fees"); fees.set_defaults(func=command_fees)
+
+    def add_listen_arguments(target: argparse.ArgumentParser) -> None:
+        target.add_argument("--host", default="127.0.0.1"); target.add_argument("--port", type=int, default=8000)
+        target.add_argument("--invoice-expiry", type=int, default=3600); target.add_argument("--poll-expiry", type=int, default=3600)
+        target.add_argument("--stream-chunk-seconds", type=int, default=10); target.add_argument("--stream-chunk-price", type=int, default=10)
+        target.add_argument("--rate-limit", type=int, default=12, help="Maximum invoice requests per client IP per minute")
+        target.add_argument("--access-log", action="store_true"); target.set_defaults(func=command_serve)
+
+    serve = sub.add_parser("serve", help="Run a buyer-facing catalog and paid-download API")
+    add_listen_arguments(serve)
+    node = sub.add_parser("node", help="Run a Satsfy node on Bitcoin Lightning and keep the operator fee")
+    add_listen_arguments(node)
     return p
 
 

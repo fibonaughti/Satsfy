@@ -15,7 +15,9 @@ The suite uses `tests/fake_lightning.py` instead of a Lightning node. Install `f
 - Fixes to the catalog, invoice, download, preview-chunk, and session flows.
 - Clearer errors, tests, and docs for behavior the code already has.
 - A new Lightning backend that creates a normal invoice and reports paid, unpaid, or expired the way Core Lightning does.
-- A written design, reviewed before code, for sending royalty payouts.
+- A written design, reviewed before code, for sending royalty payouts to collaborator wallets.
+
+A relay may pay only the origin BOLT11 stored for that sale, after the amount in the invoice matches the amount the peer quoted. Do not pay an invoice or address supplied by the buyer.
 
 ## What does not belong
 

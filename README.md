@@ -63,6 +63,28 @@ python3 satsfy.py credits
 
 `--network` and `--rpc-file` are global options, so put them before `invoice`, `sync`, or `serve`. Invoice creation uses Core Lightning's supported `invoice` RPC. The app never calls payment-sending RPC methods. See the [Core Lightning JSON-RPC guide](https://docs.corelightning.org/docs/json-rpc), [`invoice`](https://docs.corelightning.org/reference/invoice), and [`listinvoices`](https://docs.corelightning.org/reference/listinvoices).
 
+## Run a node
+
+A Satsfy node is this program, speaking to your Core Lightning node, which speaks to Bitcoin. Install [Bitcoin Core](https://bitcoincore.org/) and [Core Lightning](https://docs.corelightning.org/). Satsfy does not contain a copy of Bitcoin Core and it does not start a separate chain.
+
+Bitcoin pays miners for blocks. It does not pay every full node. A Satsfy operator is paid differently: you set a fee, buyers pay that fee inside a normal Lightning invoice, and the sats land in your Lightning wallet.
+
+```sh
+python3 satsfy.py --operator-fee 10 --operator-name 'Ada Node' --rpc-file "$LIGHTNING_RPC" node
+```
+
+`--operator-fee` and `--rpc-file` go before `node`. A sale of a 200 sat stem then invoices 210 sats. The 10 sat fee is credited to the operator. Collaborator splits are still ledger entries on the hosting node. They are not sent onward.
+
+To earn a fee on someone else's stem, remember their node and let buyers buy through you. Your node creates one invoice for their price plus your fee. After your invoice is paid, your node pays their invoice through Core Lightning and keeps the fee. Your fee also caps the Lightning routing fee your node will spend. The buyer's payment sits in your wallet until that origin payment completes, so run this only for nodes you choose to relay.
+
+```sh
+python3 satsfy.py --db ./satsfy.sqlite3 peer add https://artist-node.example
+python3 satsfy.py --db ./satsfy.sqlite3 peer list
+python3 satsfy.py --db ./satsfy.sqlite3 fees
+```
+
+`GET /api/network` lists your catalog and the catalogs of remembered peers. `POST /api/network/peers/{id}/stems/{stem_id}/invoice` starts a relayed sale. Relaying requires `--operator-fee` of at least 1 sat.
+
 ## Buyer marketplace API
 
 The API publishes only stems explicitly marked public. Adding a stem keeps it private by default. Publish or unpublish it like this:
@@ -205,9 +227,9 @@ Core Lightning has its own transport encryption. Satsfy does not reimplement tha
 
 ## What is and is not implemented
 
-**Working in this version:** SQLite music catalog, file hashing, royalty-plan validation and per-invoice split snapshots, derivative lineage, optional local preview/playback, Core Lightning invoice creation and status checking, payment-confirmed accounting credits, gated full-stem downloads, sequential paid preview chunks, local and token-authenticated production request queues, local MusicGen variation generation when AudioCraft is installed, Nostr release drafts and optional NAK signing/publishing with zap split tags, and manually recorded provenance references.
+**Working in this version:** SQLite music catalog, file hashing, royalty-plan validation and per-invoice split snapshots, derivative lineage, optional local preview/playback, Core Lightning invoice creation and status checking, payment-confirmed accounting credits, an operator fee paid to the node's own Lightning wallet, relayed sales that pay the origin invoice and keep the relay fee, gated full-stem downloads, sequential paid preview chunks, local and token-authenticated production request queues, local MusicGen variation generation when AudioCraft is installed, Nostr release drafts and optional NAK signing/publishing with zap split tags, and manually recorded provenance references.
 
-**Still requiring connected services or additional work:** hold-invoice drip streaming (this build uses separate, ordinary invoices per chunk); automatic royalty forwarding; LND or LNbits adapters; Nostr zap receipt verification or DMs; Ordinals inscription or independent on-chain verification; Taproot Assets mint/send; ZK proofs; and a TLS/reverse-proxy deployment. Live sessions accept authenticated text requests but do not tie them to zap receipts. These require protocol-specific work and infrastructure, and the original code used placeholders for them.
+**Still requiring connected services or additional work:** hold-invoice drip streaming (this build uses separate, ordinary invoices per chunk); automatic forwarding to collaborator wallets; LND or LNbits adapters; Nostr zap receipt verification or DMs; Ordinals inscription or independent on-chain verification; Taproot Assets mint/send; ZK proofs; and a TLS/reverse-proxy deployment. Live sessions accept authenticated text requests but do not tie them to zap receipts. These require protocol-specific work and infrastructure, and the original code used placeholders for them.
 
 The license field is informational and does not create or enforce a legal license. Confirm you have rights to publish each file and write explicit license terms before making a stem public.
 
