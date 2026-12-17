@@ -225,6 +225,8 @@
     const playerAudio=$("#player-audio");if(playerAudio)playerAudio.addEventListener('error',()=>{if(activePass())toast("This stem did not play. The pass may have ended, or the file is unavailable.")});
     $("#player-buy").addEventListener('click',()=>{const track=state.selected;if(!track)return;if(String(track.id).startsWith('demo-')){toast('Connect the local API to enable payments');return}openPurchase(track)});
     $("#retry-connect").addEventListener('click',loadCatalog);$("#send-request").addEventListener('click',sendSessionRequest);
+    const copyInstall=$("#copy-install");
+    if(copyInstall)copyInstall.addEventListener('click',async()=>{const line=($("#install-line")?.textContent||"").trim();try{await navigator.clipboard.writeText(line);toast('Line copied')}catch{toast('Select the line and copy it')}});
     window.addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();$("#search-input").focus()}if(e.key==='Escape'){clearInterval(streamPoll)}});
     dialog.addEventListener('close',()=>clearInterval(streamPoll));streamDialog.addEventListener('close',()=>{clearInterval(streamPoll);state.stream=null});
   }

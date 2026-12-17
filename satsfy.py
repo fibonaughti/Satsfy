@@ -1354,7 +1354,7 @@ def command_serve(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     if offer["offered"]:
         print(f"Pass: {offer['price_sats']} sats for {offer['days']} days of play on this node's published stems. The pass does not split stem royalties.")
     print(f"Operator fee: {fee} sats per sale, kept by {name} in this Lightning wallet.")
-    print("GET /api/node · GET /api/status · GET /STATUS.txt · GET /api/network · GET /api/fees · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
+    print("GET /api/node · GET /api/status · GET /STATUS.txt · GET /INSTALL.txt · GET /api/network · GET /api/fees · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
     print("Paid downloads are bearer links. Keep this server private or put it behind HTTPS/TLS.")
     try:
         httpd.serve_forever(poll_interval=0.5)
@@ -1428,12 +1428,13 @@ def make_server(args: argparse.Namespace):
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
             try:
-                if path in {"/", "/styles.css", "/frontend.js", "/README.md", "/STATUS.txt"}:
+                if path in {"/", "/styles.css", "/frontend.js", "/README.md", "/STATUS.txt", "/INSTALL.txt"}:
                     static_files = {"/": ("index.html", "text/html; charset=utf-8"),
                                     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
                                     "/frontend.js": ("frontend.js", "text/javascript; charset=utf-8"),
                                     "/README.md": ("README.md", "text/plain; charset=utf-8"),
-                                    "/STATUS.txt": ("STATUS.txt", "text/plain; charset=utf-8")}
+                                    "/STATUS.txt": ("STATUS.txt", "text/plain; charset=utf-8"),
+                                    "/INSTALL.txt": ("INSTALL.txt", "text/plain; charset=utf-8")}
                     filename, content_type = static_files[path]
                     data = (Path(__file__).parent / filename).read_bytes()
                     self.send_response(200)

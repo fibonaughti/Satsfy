@@ -2,6 +2,16 @@
 
 **Own your sounds like sats.**
 
+## Give this line to your AI
+
+Copy this into a coding agent. It reads the install file, sets Satsfy up on that computer, and asks before it installs Lightning. You pay for your own agent's usage.
+
+```
+Get https://raw.githubusercontent.com/fibonaughti/Satsfy/main/INSTALL.txt and install Satsfy for me. Walk me through it.
+```
+
+The same line is on the buyer page. The agent does not start a mainnet download unless you ask for mainnet.
+
 Satsfy is a local-first stem catalog and a small buyer API. You keep the audio files. You set the price and the royalty splits. Satsfy asks your Core Lightning node for a normal BOLT11 invoice, checks that the node reports it paid, and then releases a short-lived download link. The catalog and the payment ledger live in SQLite.
 
 The repository is public so other people can run it, review it, and send improvements. See [CONTRIBUTING.md](CONTRIBUTING.md). The license is [MIT](LICENSE).
@@ -301,6 +311,7 @@ Working in this version:
 - Search can hide songs marked AI or hybrid. Songs with no maker name stay listed
 - Nostr relay status through NAK, plus `STATUS.txt` and `GET /api/status`
 - Optional NAK release notes, `zap-verify`, `ord` inscription with `--commit`, MusicGen variations, and token-gated session requests
+- An install line for a coding agent. The agent follows `INSTALL.txt`, stays on loopback, and asks before Lightning
 
 Not in this version:
 

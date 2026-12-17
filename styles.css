@@ -71,6 +71,11 @@
 .status-list li{margin:0 0 8px}
 .status-list b{color:var(--text);font-weight:600}
 #status-hash{display:block;margin-top:8px;word-break:break-all}
+.install-card{margin:18px 0 8px;padding:18px 20px;border:1px solid #30372e;border-radius:8px;background:#171a17}
+.install-card h2{margin:8px 0 6px;font:500 22px var(--display);letter-spacing:-.4px}
+.install-card p{margin:0 0 12px;max-width:62ch;color:#9ca398;font-size:13px;line-height:1.45}
+.install-line{display:block;margin:0 0 12px;padding:12px;border:1px solid #363e32;border-radius:4px;background:#121511;color:#dce7ce;font:12px/1.45 var(--mono);overflow-wrap:anywhere}
+.install-actions{display:flex;flex-wrap:wrap;gap:8px}
 .maker-filters{flex-wrap:wrap;align-items:center;margin:-4px 0 14px;max-width:100%}
 .ai-search{display:inline-flex;align-items:center;gap:8px;margin-left:4px;padding:7px 2px;color:#d5e7b4;font:11px var(--sans);cursor:pointer}
 .ai-search input{width:16px;height:16px;margin:0;accent-color:#c8f169}
@@ -98,6 +103,10 @@ body.player-open{padding-bottom:84px}
   .player-actions .button{flex:1;min-height:44px;font-size:12px}
   body.player-open{padding-bottom:calc(176px + env(safe-area-inset-bottom))}
   .maker-badge{font-size:11px}
+  .install-card{padding:16px}
+  .install-card h2{font-size:26px}
+  .install-card p,.install-line{font-size:15px}
+  .install-actions .button{width:100%;min-height:48px;font-size:13px}
   .ai-search{min-height:44px;font-size:14px}
   .ai-search input{width:18px;height:18px}
   .pass-offer{flex-direction:column;align-items:stretch}

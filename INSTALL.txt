@@ -1,0 +1,47 @@
+SATSFY INSTALL
+Give this file to a coding agent. Install Satsfy for the person, then walk them through the next choice.
+Repository: https://github.com/fibonaughti/Satsfy
+License: MIT. Copyright 2026 Fibonaughti.
+
+WHAT IT IS
+Satsfy is a local stem catalog. The person keeps the audio files, sets the price, and asks Core Lightning for a normal BOLT11 invoice. A paid invoice releases a short-lived download. The buyer page can also play a preview one chunk at a time, or play this node's published stems for a set number of days when a pass is turned on.
+
+The program is one Python file from the standard library, plus a static buyer page. Hashes in Satsfy are SHA-256. Invoice signatures stay in Core Lightning. Nostr signatures stay in NAK. Both of those tools use secp256k1. Do not add another hash or another curve.
+
+TWO LEVELS
+1. Listen and catalog. Python is enough. No Bitcoin download.
+2. Real invoices. Core Lightning on Bitcoin. Ask before this level. Start on regtest or signet. Do not start a mainnet initial block download unless the person types that they want mainnet.
+
+DO NOT
+- Do not start Bitcoin mainnet, and do not begin a mainnet block download, unless the person explicitly asks for mainnet.
+- Do not bind the HTTP server, bitcoind RPC, or Core Lightning RPC to anything except 127.0.0.1, localhost, or ::1 unless the person asks. If they ask, say that a public port needs HTTPS in front and a firewall.
+- Do not print, commit, or paste RPC passwords, NOSTR_SECRET_KEY, wallet seeds, or bearer tokens.
+- Do not publish, pay, or inscribe a file the person did not choose.
+- Do not install ord, NAK, MusicGen, or ffmpeg unless the person asks. The catalog runs without them.
+- Do not claim the tests are an audit. STATUS.txt has no separate signature.
+
+ASK, THEN WAIT, BEFORE EACH OF THESE
+- Cloning into a directory
+- Installing Bitcoin Core or Core Lightning
+- Creating a wallet, mining regtest blocks, or opening a channel
+- Publishing a stem, setting a price, or turning on a pass
+- Binding a public port
+- Creating a Nostr key
+- Paying an invoice
+
+STEPS
+1. Check python3 --version. Satsfy needs Python 3.9 or newer. If it is missing, tell the person and stop.
+2. Ask where to put the checkout. The default is a folder named satsfy in their home directory. Clone https://github.com/fibonaughti/Satsfy only after they agree.
+3. From that directory, run: python3 satsfy.py --help
+4. Start the catalog on loopback: python3 satsfy.py serve
+   It listens at http://127.0.0.1:8000. Open that page. With no stems yet, say so. The page is the player for this computer.
+5. Walk them through one stem they already have. Ask for the file path, the price in sats, and the owner name. Then run:
+   python3 satsfy.py add PATH --price SATS --owner "NAME" --publish
+   Optional: --maker human, --maker ai, or --maker hybrid. If they omit it, a generator name in the file such as Suno, Udio, or MusicGen marks the stem AI. No name stays unstated. An unstated stem is not proof a person played it.
+6. Reload http://127.0.0.1:8000. Show them the stem, Include AI songs, Pay to play, and Get stem.
+7. Explain Lightning in one paragraph. Pay to play, Get stem, and a pass each need a Core Lightning invoice. A pass is off until they set --subscription-sats and --subscription-days on serve or node. The pass plays this node's published stems until it ends. The sats stay in this node's wallet. A pass does not pay stem collaborators and does not include other nodes.
+8. Ask if they want real invoices now. If they say yes, follow the README section "First regtest node". Prefer regtest or signet. Keep RPC on loopback. Do not start mainnet.
+9. Point them at STATUS.txt in the checkout and at GET /api/status once the server is up. Say the tests use a fake lightning-cli and are not an independent audit.
+
+DONE WHEN
+The buyer page is open on loopback, the person knows how to add a stem, and they have decided whether to connect Lightning. Stop there and ask what they want next.
