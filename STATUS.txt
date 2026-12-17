@@ -62,6 +62,6 @@ APP UPGRADES
 - 8863606 | 2026-12-17 | Keep SHA-256 inside Satsfy. Leave secp256k1 signatures to Core Lightning and NAK.
 - a844a46 | 2026-12-17 | Let the node keep an operator fee in its Lightning wallet.
 - 129caa0 | 2026-12-17 | Add pubkey keysends, zap receipt checks, ord inscription records, and relay recovery.
-- next | 2026-12-17 | Phone layout, Nostr relay status, and this status file.
+- 87a57e3 | 2026-12-17 | Phone layout, Nostr relay status, and this status file.
 
 GET /api/status returns these same security updates and app upgrades.
