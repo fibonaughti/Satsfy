@@ -195,6 +195,14 @@ python3 satsfy.py generate 1 --prompt 'A warmer analog synth bass variation' \
 
 The command requires a melody-capable MusicGen model and uses the source stem as a melody guide. Generated audio is stored as a derivative linked to the source stem, and inherits the source's royalty split plan. MusicGen is optional and is not installed by Satsfy.
 
+## Cryptography
+
+Satsfy hashes file contents and access tokens with SHA-256. The program does not implement a signature scheme. Core Lightning signs invoices, and NAK signs a Nostr note if you ask it to. Both use secp256k1.
+
+A download link is a random token from the operating system. The database stores the SHA-256 of that token. The raw token is the bearer secret.
+
+Core Lightning has its own transport encryption. Satsfy does not reimplement that code. A test scans `satsfy.py` and the buyer page and fails if another hash or another curve is added there.
+
 ## What is and is not implemented
 
 **Working in this version:** SQLite music catalog, file hashing, royalty-plan validation and per-invoice split snapshots, derivative lineage, optional local preview/playback, Core Lightning invoice creation and status checking, payment-confirmed accounting credits, gated full-stem downloads, sequential paid preview chunks, local and token-authenticated production request queues, local MusicGen variation generation when AudioCraft is installed, Nostr release drafts and optional NAK signing/publishing with zap split tags, and manually recorded provenance references.

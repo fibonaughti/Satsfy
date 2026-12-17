@@ -222,5 +222,23 @@ class BuyerApiTests(unittest.TestCase):
         self.assertIn("Brighter hats", listed)
 
 
+class CryptoPolicyTests(unittest.TestCase):
+    def test_product_code_stays_on_sha256(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        banned = (
+            "hashlib.md5", "hashlib.sha1", "hashlib.sha512", "hashlib.sha3", "hashlib.blake",
+            "ed25519", "curve25519", "nacl", "secp256r1", "ripemd",
+        )
+        for name in ("satsfy.py", "frontend.js", "index.html"):
+            text = (root / name).read_text(encoding="utf-8").lower()
+            for word in banned:
+                self.assertNotIn(word, text, f"{name} mentions {word}")
+        source = (root / "satsfy.py").read_text(encoding="utf-8")
+        self.assertIn("hashlib.sha256", source)
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("SHA-256", readme)
+        self.assertIn("secp256k1", readme)
+
+
 if __name__ == "__main__":
     unittest.main()

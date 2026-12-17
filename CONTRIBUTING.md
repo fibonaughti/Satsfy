@@ -23,6 +23,8 @@ Do not add a command that claims to inscribe an Ordinal, verify a zap, forward a
 
 Keep the core program on the Python standard library. Optional tools such as `ffmpeg`, NAK, and MusicGen stay optional.
 
+Hash with SHA-256. Leave invoice signatures to Core Lightning and Nostr signatures to NAK. Both of those tools use secp256k1. Do not add MD5, SHA-1, SHA-512, BLAKE, or another curve to this program. The test suite rejects those names in `satsfy.py` and the buyer page.
+
 ## Secrets
 
 Do not commit Lightning RPC sockets, Nostr keys, databases, or audio you do not have rights to publish. `NOSTR_SECRET_KEY` is read from the environment only.
