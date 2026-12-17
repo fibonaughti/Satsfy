@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.Python
+.DS_Store
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+.venv/
+venv/
+satsfy-variations/
+satsfy-*-preview.mp3

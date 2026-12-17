@@ -1,0 +1,214 @@
+# Satsfy
+
+**Own your sounds like sats.**
+
+Satsfy is a local-first stem catalog and a small buyer API. You keep the audio files. You set the price and the royalty splits. Satsfy asks your Core Lightning node for a normal BOLT11 invoice, checks that the node reports it paid, and then releases a short-lived download link. The catalog and the payment ledger live in SQLite.
+
+The repository is public so other people can run it, review it, and send improvements. See [CONTRIBUTING.md](CONTRIBUTING.md). The license is [MIT](LICENSE).
+
+Satsfy does not treat one Lightning invoice as a hold invoice, forward payouts, or inscribe an Ordinal. Royalty credits are an accounting ledger on this machine. Payout destinations are notes until a payout design exists. Provenance and Nostr commands record or publish metadata. They do not verify chain data or zap receipts.
+
+The app is one Python file from the standard library, plus a static buyer page served by `satsfy serve`.
+
+## Requirements
+
+- Python 3.9 or newer. The core app uses only the Python standard library.
+- Core Lightning (`lightningd` and `lightning-cli`) for real invoices and paid downloads. Configure the RPC socket path with `LIGHTNING_RPC` or `--rpc-file`.
+- `ffmpeg` to render preview clips (optional).
+- `ffplay`, `mpv`, or macOS `afplay` to play a local file from the terminal (optional).
+
+The core app does not require `pyln-client`, `pydub`, `web3`, `snarkjs`, Flask, or a Nostr private key. MusicGen is an optional dependency for the local variation command. Dependencies in the old prototype were either unused or wired to placeholder code.
+
+## Quick start
+
+```sh
+cd /path/to/satsfy
+python3 satsfy.py --help
+python3 satsfy.py add ./stems/kick.wav --price 200 --owner Fibonaughti \
+  --splits 'Fibonaughti=70,Producer=20,Engineer=10'
+python3 satsfy.py list
+python3 satsfy.py show 1
+```
+
+The first run creates a database at `$XDG_DATA_HOME/satsfy/satsfy.sqlite3`, or `~/.local/share/satsfy/satsfy.sqlite3` if `XDG_DATA_HOME` is not set. Override it with `--db ./satsfy.sqlite3` **before** the command name. Audio files stay where they are; Satsfy stores their absolute path and SHA-256 digest.
+
+Add a derivative and preserve its lineage:
+
+```sh
+python3 satsfy.py derive 1 ./stems/kick-alt.wav --name 'Kick alternate' --price 250 \
+  --owner Fibonaughti --splits 'Fibonaughti=80,Producer=20'
+```
+
+Change or inspect a royalty plan:
+
+```sh
+python3 satsfy.py set-splits 1 'Fibonaughti=70,Producer=20,Engineer=10'
+python3 satsfy.py show 1
+python3 satsfy.py credits
+```
+
+Shares are specified as `Recipient=percent[@destination]`. Percentages may have up to two decimal places and must add to exactly 100.00%. Destinations are recorded for reference only; Satsfy does not send outgoing payments.
+
+## Core Lightning
+
+Use a test node first. Satsfy asks Core Lightning to create a **normal, single-payment BOLT11 invoice**. It then checks invoice status with `listinvoices`; when Core Lightning reports `paid`, the app records a receipt and allocates integer millisatoshi credits across the current split plan. Credits are a local accounting ledger, not transfers to collaborators.
+
+```sh
+export LIGHTNING_RPC="$HOME/.lightning/signet/lightning-rpc"
+python3 satsfy.py --network signet invoice 1
+python3 satsfy.py --network signet invoices
+python3 satsfy.py --network signet sync
+python3 satsfy.py credits
+```
+
+`--network` and `--rpc-file` are global options, so put them before `invoice`, `sync`, or `serve`. Invoice creation uses Core Lightning's supported `invoice` RPC. The app never calls payment-sending RPC methods. See the [Core Lightning JSON-RPC guide](https://docs.corelightning.org/docs/json-rpc), [`invoice`](https://docs.corelightning.org/reference/invoice), and [`listinvoices`](https://docs.corelightning.org/reference/listinvoices).
+
+## Buyer marketplace API
+
+The API publishes only stems explicitly marked public. Adding a stem keeps it private by default. Publish or unpublish it like this:
+
+```sh
+python3 satsfy.py publish 1
+python3 satsfy.py unpublish 1
+```
+
+Run the API on loopback while developing:
+
+```sh
+python3 satsfy.py --rpc-file "$LIGHTNING_RPC" --network signet serve
+```
+
+It listens at `http://127.0.0.1:8000` by default. Routes:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/stems` | List public stems and their prices, hashes, and license notes |
+| `GET` | `/api/stems/{id}` | Read public stem metadata |
+| `POST` | `/api/stems/{id}/invoice` | Create an invoice for the published stem |
+| `GET` | `/api/invoices/{payment_hash}` | Check payment; when paid, receive a temporary download URL |
+| `GET` | `/download/{token}` | Download the paid stem while the bearer link is valid |
+| `POST` | `/api/stems/{id}/stream` | Start pay-per-chunk preview stream; returns a stream token and first invoice |
+| `GET` | `/api/streams/status` | Check the current chunk invoice; after payment, returns a short-lived audio chunk URL |
+| `POST` | `/api/streams/next` | After the prior chunk is paid, request the next chunk invoice |
+| `GET` | `/api/stream-chunks/{token}` | Download the paid audio chunk |
+
+Example buyer flow:
+
+```sh
+curl http://127.0.0.1:8000/api/stems
+curl -X POST http://127.0.0.1:8000/api/stems/1/invoice
+# Pay the returned BOLT11 invoice with the buyer's Lightning wallet.
+# Poll the returned status_url until status is "paid".
+# Fetch the returned download_url before its expiry.
+```
+
+For value-for-value previews, the service uses a sequence of ordinary Lightning invoices, one per chunk. This is separate from hold-invoice drip streaming: each chunk is released only after its own invoice is reported paid by Core Lightning. Configure chunk length and price when starting the API:
+
+```sh
+python3 satsfy.py --rpc-file "$LIGHTNING_RPC" --network signet serve \
+  --stream-chunk-seconds 10 --stream-chunk-price 10
+```
+
+Buyer flow:
+
+```sh
+# Start a stream; save stream_token and pay the returned BOLT11 invoice.
+curl -X POST http://127.0.0.1:8000/api/stems/1/stream
+
+# Poll for a paid chunk. Pass the returned stream_token as a bearer token.
+curl -H 'Authorization: Bearer STREAM_TOKEN' http://127.0.0.1:8000/api/streams/status
+
+# Download the returned chunk_url, then request the next invoice.
+curl -H 'Authorization: Bearer STREAM_TOKEN' http://127.0.0.1:8000/api/streams/next -X POST
+```
+
+Repeat status → download → next until the API returns `finished`. Stream tokens and chunk URLs grant access, so keep them private. Chunk delivery requires `ffmpeg` on the server.
+
+The download URL is a bearer credential. Do not post it publicly. By default it is valid for one hour. The API rate-limits invoice creation per client IP and exposes no local file paths. Keep the service on loopback unless you deliberately configure a reverse proxy with HTTPS, firewall rules, and appropriate operational monitoring. The built-in HTTP server is not a production TLS server.
+
+Set a public bind explicitly only when your network and TLS proxy are configured:
+
+```sh
+python3 satsfy.py --rpc-file "$LIGHTNING_RPC" --network signet serve --host 127.0.0.1 --port 8000
+```
+
+Do not expose the Core Lightning RPC socket or Satsfy's SQLite database to buyers.
+
+## Other local commands
+
+```sh
+python3 satsfy.py preview 1 --start 15 --seconds 20 --output ./preview.mp3
+python3 satsfy.py play 1
+python3 satsfy.py inscription-note 1 <64-character-transaction-id>
+python3 satsfy.py nostr-draft 1 --output ./release-event.json \
+  --zap-recipient '<64-hex-pubkey>,wss://relay.example,1'
+```
+
+An inscription note is an unverified transaction reference. A Nostr draft is unsigned and unpublished. Zap tags are metadata for a NIP-57 aware signing client; Satsfy does not create invoices for those recipients or verify incoming zap receipts. See the [NIP-57 specification](https://github.com/nostr-protocol/nips/blob/master/57.md).
+
+To publish directly, install [NAK](https://github.com/fiatjaf/nak), set `NOSTR_SECRET_KEY` in your shell using a NAK-supported key, and explicitly run:
+
+```sh
+python3 satsfy.py nostr-publish 1 \
+  --relay wss://relay.damus.io \
+  --zap-recipient '<64-hex-pubkey>,wss://relay.example,1'
+```
+
+NAK signs and publishes the release event to the relays you name. The secret key is read from the environment, not passed as a command argument or saved in Satsfy's database. Zap split tags advertise recipient weights; they do not split the Lightning invoice. Each recipient's LNURL service must support NIP-57 to issue and publish valid zap receipts.
+
+## Local production sessions
+
+The terminal can keep a request queue while you work on a live session:
+
+```sh
+python3 satsfy.py session start 'Friday beat session'
+python3 satsfy.py session request 1 --requester Listener42 'Add a brighter hi-hat pattern'
+python3 satsfy.py session list --active
+python3 satsfy.py session complete 1 1
+python3 satsfy.py session end 1
+```
+
+This is a producer-side queue. It does not collect zaps or verify payments.
+
+To accept listener requests over the API, start the HTTP service. It can run without Lightning for request-only sessions. `session start` prints a bearer token; share it privately over HTTPS, then listeners can submit short text requests:
+
+```sh
+python3 satsfy.py --db ./satsfy.sqlite3 serve --port 8000
+python3 satsfy.py --db ./satsfy.sqlite3 session start 'Friday beat session'
+curl -X POST http://127.0.0.1:8000/api/sessions/1/requests \
+  -H 'Authorization: Bearer SESSION_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -d '{"requester":"Listener42","request":"Add a brighter hi-hat pattern"}'
+python3 satsfy.py --db ./satsfy.sqlite3 session list --active
+```
+
+The API queues requests only. It does not collect or verify Lightning payments; the session token grants request access until you end the session.
+
+## Optional local AI variations
+
+Install AudioCraft and its PyTorch dependencies using the [AudioCraft setup instructions](https://github.com/facebookresearch/audiocraft). Model weights may need to download the first time. The official MusicGen guidance recommends a GPU; the medium model is listed as needing at least 16 GB of GPU memory.
+
+```sh
+python3 satsfy.py generate 1 --prompt 'A warmer analog synth bass variation' \
+  --model facebook/musicgen-melody --seconds 8 --price 100
+```
+
+The command requires a melody-capable MusicGen model and uses the source stem as a melody guide. Generated audio is stored as a derivative linked to the source stem, and inherits the source's royalty split plan. MusicGen is optional and is not installed by Satsfy.
+
+## What is and is not implemented
+
+**Working in this version:** SQLite music catalog, file hashing, royalty-plan validation and per-invoice split snapshots, derivative lineage, optional local preview/playback, Core Lightning invoice creation and status checking, payment-confirmed accounting credits, gated full-stem downloads, sequential paid preview chunks, local and token-authenticated production request queues, local MusicGen variation generation when AudioCraft is installed, Nostr release drafts and optional NAK signing/publishing with zap split tags, and manually recorded provenance references.
+
+**Still requiring connected services or additional work:** hold-invoice drip streaming (this build uses separate, ordinary invoices per chunk); automatic royalty forwarding; LND or LNbits adapters; Nostr zap receipt verification or DMs; Ordinals inscription or independent on-chain verification; Taproot Assets mint/send; ZK proofs; and a TLS/reverse-proxy deployment. Live sessions accept authenticated text requests but do not tie them to zap receipts. These require protocol-specific work and infrastructure, and the original code used placeholders for them.
+
+The license field is informational and does not create or enforce a legal license. Confirm you have rights to publish each file and write explicit license terms before making a stem public.
+
+## Development
+
+Tests use a fake `lightning-cli` and do not need a node, a network, or API keys. `ffmpeg` is required for the paid-preview test.
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+GitHub Actions runs the same suite on Python 3.11 and 3.12.
