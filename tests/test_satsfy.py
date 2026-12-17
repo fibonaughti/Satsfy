@@ -5,6 +5,7 @@ import hashlib
 import http.server
 import json
 import math
+import os
 import sqlite3
 import struct
 import sys
@@ -242,6 +243,129 @@ class CryptoPolicyTests(unittest.TestCase):
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("SHA-256", readme)
         self.assertIn("secp256k1", readme)
+
+
+class NostrStatusTests(unittest.TestCase):
+    def test_status_uses_nak_and_hides_the_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nak = root / "nak"
+            nak.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = key ] && [ \"$2\" = public ]; then\n"
+                "  while read -r line; do :; done\n"
+                "  printf '%s\\n' 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"$1\" = req ]; then\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            nak.chmod(0o755)
+            secret = "nsec1unit-test-secret-not-a-real-key"
+            saved = {name: os.environ.get(name) for name in ("PATH", "NOSTR_SECRET_KEY", "SATSFY_NOSTR_RELAYS")}
+            os.environ["PATH"] = str(root)
+            os.environ["NOSTR_SECRET_KEY"] = secret
+            os.environ["SATSFY_NOSTR_RELAYS"] = "wss://relay.example,http://drop-me.example"
+            satsfy._NOSTR_CACHE.update(key=None, at=0.0, body=None)
+            db, rpc = root / "nostr.sqlite3", root / "rpc.json"
+            args = satsfy.build_parser().parse_args([
+                "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+                "--network", "regtest", "node", "--port", "0",
+            ])
+            httpd = satsfy.make_server(args)
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                with urllib.request.urlopen(base + "/api/nostr", timeout=10) as response:
+                    body = json.loads(response.read().decode())
+                encoded = json.dumps(body)
+                self.assertNotIn(secret, encoded)
+                self.assertNotIn("nsec", encoded)
+                self.assertTrue(body["connected"], body)
+                self.assertTrue(body["nak"])
+                self.assertTrue(body["signer"])
+                self.assertEqual(body["pubkey"], "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                self.assertEqual(body["relays"], [{"url": "wss://relay.example", "reachable": True}])
+                os.environ.pop("NOSTR_SECRET_KEY")
+                os.environ["PATH"] = "/usr/bin"
+                satsfy._NOSTR_CACHE.update(key=None, at=0.0, body=None)
+                with urllib.request.urlopen(base + "/api/nostr", timeout=10) as response:
+                    quiet = json.loads(response.read().decode())
+                self.assertFalse(quiet["connected"])
+                self.assertFalse(quiet["nak"])
+                self.assertFalse(quiet["signer"])
+                self.assertIsNone(quiet["pubkey"])
+                self.assertNotIn(secret, json.dumps(quiet))
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=3)
+                httpd.server_close()
+                for name, value in saved.items():
+                    if value is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = value
+                satsfy._NOSTR_CACHE.update(key=None, at=0.0, body=None)
+
+
+class PublicStatusTests(unittest.TestCase):
+    def test_status_hash_matches_the_file_and_hides_the_secret(self) -> None:
+        document = (Path(satsfy.__file__).resolve().parent / "STATUS.txt").read_bytes()
+        digest = hashlib.sha256(document).hexdigest()
+        secret = os.environ.get("NOSTR_SECRET_KEY")
+        satsfy._LIGHTNING_CACHE.update(at=0.0, body=None)
+        satsfy._NOSTR_CACHE.update(key=None, at=0.0, body=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, rpc = root / "status.sqlite3", root / "rpc.json"
+            args = satsfy.build_parser().parse_args([
+                "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+                "--network", "regtest", "--operator-fee", "10", "--operator-name", "Ada Node",
+                "node", "--port", "0",
+            ])
+            httpd = satsfy.make_server(args)
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                with urllib.request.urlopen(base + "/api/status", timeout=10) as response:
+                    body = json.loads(response.read().decode())
+                encoded = json.dumps(body)
+                if secret:
+                    self.assertNotIn(secret, encoded)
+                self.assertNotIn("nsec", encoded)
+                self.assertEqual(body["audit"]["sha256"], digest)
+                self.assertFalse(body["audit"]["signed"])
+                self.assertEqual(body["audit"]["file"], "/STATUS.txt")
+                self.assertTrue(body["node"]["running"])
+                self.assertEqual(body["node"]["name"], "Ada Node")
+                self.assertEqual(body["node"]["fee_sats"], 10)
+                self.assertEqual(body["node"]["network"], "regtest")
+                self.assertFalse(body["lightning"]["reachable"])
+                self.assertFalse(body["nostr"]["checked"])
+                self.assertGreaterEqual(len(body["security_updates"]), 4)
+                self.assertGreaterEqual(len(body["app_upgrades"]), 5)
+                text = document.decode("utf-8")
+                for item in body["security_updates"]:
+                    self.assertIn(item["id"], text)
+                for item in body["app_upgrades"]:
+                    self.assertIn(item["version"], text)
+                summaries = " ".join(item["summary"] for item in body["app_upgrades"])
+                self.assertIn("Phone layout", summaries)
+                with urllib.request.urlopen(base + "/STATUS.txt", timeout=10) as response:
+                    served = response.read()
+                self.assertEqual(served, document)
+                self.assertEqual(hashlib.sha256(served).hexdigest(), digest)
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=3)
+                httpd.server_close()
+                satsfy._LIGHTNING_CACHE.update(at=0.0, body=None)
+                satsfy._NOSTR_CACHE.update(key=None, at=0.0, body=None)
 
 
 class Bolt11Tests(unittest.TestCase):

@@ -1,0 +1,67 @@
+SATSFY PUBLIC STATUS
+Version: 1
+Date: 2026-12-17
+Repository: https://github.com/fibonaughti/Satsfy
+Canonical copy: STATUS.txt
+
+Check this file before you trust a node that serves it.
+
+1. SHA-256. Hash these exact bytes:
+
+     shasum -a 256 STATUS.txt
+
+   A running node reports that hash at GET /api/status in audit.sha256
+   and serves the same bytes at /STATUS.txt. If the hashes differ, the
+   node is not serving this copy.
+
+2. This file has no separate signature. Satsfy does not ship a signing
+   key for it. Core Lightning and NAK remain the signature tools, and
+   both use secp256k1. This program hashes with SHA-256 only.
+
+
+NODE RUNNING
+
+This file does not claim that a particular machine is online. The node
+you are talking to answers GET /api/status while its process is up.
+That answer names the operator, the fee, and the network, and says
+whether Core Lightning answered getinfo. Regtest in that answer means
+the coins are regtest coins.
+
+The buyer page has a Status tab with the same answer.
+
+
+PUBLIC AUDIT
+
+Anyone can read the repository and run:
+
+    python3 -m unittest discover -s tests
+
+The tests use a fake lightning-cli. They do not prove a live channel or
+a mainnet payment. CryptoPolicyTests rejects other hashes and other
+curves in satsfy.py and the buyer page.
+
+No independent audit firm has signed this release. A passing test run
+is not that signature.
+
+The records below are the security notes and the app upgrades shipped
+with this copy. They do not cover hold invoices, payouts to a
+destination that is not a compressed pubkey, Nostr direct messages, or
+an on-chain check of an inscription.
+
+
+SECURITY UPDATES
+
+- 2026-12-17 | peer-https | Remote peer URLs must use HTTPS. Localhost may use HTTP. The node does not follow redirects, and peer JSON stops at 1 MiB.
+- 2026-12-17 | relay-hold | A relay that cannot pay the origin holds the sale. One refund of the full amount the buyer paid can be sent. A second refund is refused.
+- 2026-12-17 | download-token | A paid download link is a random bearer token. The database stores only its SHA-256.
+- 2026-12-17 | amount-parse | A Core Lightning amount such as 200000msat is accepted as a paid invoice.
+
+APP UPGRADES
+
+- 55ee633 | 2026-12-17 | Publish the working buyer loop: catalog, Lightning invoices, and paid downloads.
+- 8863606 | 2026-12-17 | Keep SHA-256 inside Satsfy. Leave secp256k1 signatures to Core Lightning and NAK.
+- a844a46 | 2026-12-17 | Let the node keep an operator fee in its Lightning wallet.
+- 129caa0 | 2026-12-17 | Add pubkey keysends, zap receipt checks, ord inscription records, and relay recovery.
+- next | 2026-12-17 | Phone layout, Nostr relay status, and this status file.
+
+GET /api/status returns these same security updates and app upgrades.

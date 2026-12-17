@@ -14,7 +14,8 @@
   const dialog = $("#purchase-dialog"), streamDialog = $("#stream-dialog");
   let toastTimer;
   function toast(message){const el=$("#toast");el.textContent=message;el.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove("show"),2400)}
-  function setPage(name){$$('.page').forEach(p=>p.classList.toggle('active',p.id===`page-${name}`));$$('.nav-link').forEach(b=>b.classList.toggle('active',b.dataset.page===name));window.scrollTo({top:0,behavior:'smooth'})}
+  const pages=new Set(["discover","sessions","about","status"]);
+  function setPage(name){if(!pages.has(name))return;$$('.page').forEach(p=>p.classList.toggle('active',p.id===`page-${name}`));$$('.nav-link,.tab-link').forEach(b=>b.classList.toggle('active',b.dataset.page===name));if(location.hash!==`#${name}`)history.replaceState(null,"",`#${name}`);window.scrollTo({top:0,behavior:'smooth'});if(name==="status")loadStatus()}
   function toneFor(track){if(track.tone)return track.tone;const s=(track.category||track.name||"").toLowerCase();if(s.includes('bass'))return'mint';if(s.includes('vocal'))return'rose';if(s.includes('synth')||s.includes('pad'))return'violet';if(s.includes('drum')||s.includes('kick'))return'gold';return'blue'}
   function categoryFor(track){if(track.category)return track.category;const s=(track.name||"").toLowerCase();if(/kick|drum|rim|snare|hat|loop/.test(s))return'Drums';if(/bass|808/.test(s))return'Bass';if(/vocal|voice|choir/.test(s))return'Vocals';return'Synths'}
   function renderTracks(){
@@ -24,7 +25,7 @@
     if(!list.length){grid.innerHTML='<div class="empty-state">No sounds match that search. Try another title or category.</div>';return}
     grid.innerHTML=list.map(t=>{const category=categoryFor(t),tone=toneFor(t),artist=(t.owner||'Independent artist');const demo=String(t.id).startsWith('demo-');const remote=t.peerId!=null;return `<article class="track-card"><div class="cover-art" data-tone="${escapeHtml(tone)}"><span class="cover-tag">${escapeHtml(category.toUpperCase())} · ${remote?'RELAY':'STEM'}</span><span class="cover-symbol">${escapeHtml(t.symbol||category.slice(0,2).toUpperCase())}</span><div class="cover-actions"><button class="round-action" data-action="preview" data-id="${escapeHtml(t.id)}" aria-label="Preview ${escapeHtml(t.name)}" title="Preview" ${remote?'disabled':''}>▶</button></div></div><div class="track-meta"><h3 class="track-title">${escapeHtml(t.name)}</h3><div class="artist-row"><span class="artist-avatar">${escapeHtml(artist.slice(0,1).toUpperCase())}</span>${escapeHtml(artist)}</div><div class="track-footer"><span class="license-tag">${escapeHtml(t.license||'LICENSE DETAILS WITH ARTIST')}</span><span class="price">${Number(t.total_sats ?? t.price_sats).toLocaleString()} sats</span></div><div class="track-actions"><button class="preview-btn" data-action="preview" data-id="${escapeHtml(t.id)}" ${remote?'disabled title="Preview runs on the origin node"':''}>PAY PER CHUNK</button><button class="buy-btn" data-action="buy" data-id="${escapeHtml(t.id)}" ${demo?'disabled title="Connect the local API to enable payments"':''}>GET STEM ↗</button></div></div></article>`}).join('');
   }
-  function setMode(live){state.api=live;const pill=$("#mode-pill");pill.classList.toggle('demo',!live);pill.querySelector('span').textContent=live?'API CONNECTED':'DEMO MODE';$("#connection-banner").hidden=live;const lightning=$("#lightning-state");if(lightning&&!lightning.dataset.live)lightning.textContent=live?'API READY · NODE REQUIRED FOR PAYMENTS':'NODE NOT CONNECTED';}
+  function setMode(live){state.api=live;const pill=$("#mode-pill");pill.classList.toggle('demo',!live);const long=pill.querySelector('.pill-long');const short=pill.querySelector('.pill-short');if(long)long.textContent=live?'API CONNECTED':'DEMO MODE';if(short)short.textContent=live?'LIVE':'DEMO';$("#connection-banner").hidden=live;const lightning=$("#lightning-state");if(lightning&&!lightning.dataset.live)lightning.textContent=live?'API READY · NODE REQUIRED FOR PAYMENTS':'NODE NOT CONNECTED';}
   function fillArtist(network){
     const node=network.node||{};
     const lightning=$("#lightning-state");
@@ -34,6 +35,7 @@
       const rows=network.peers||[];
       peers.innerHTML=rows.length?rows.map(peer=>`<li>${escapeHtml(peer.base_url)} · ${escapeHtml(peer.error||peer.name||"peer")}</li>`).join(""):"<li>No peers yet. Add one from the terminal.</li>";
     }
+    loadNostr();
     fetch("/api/fees",{headers:{"Accept":"application/json"},cache:"no-store"}).then(async response=>{
       if(!response.ok)return;
       const fees=await response.json();
@@ -68,9 +70,84 @@
         if(!Array.isArray(data.stems))throw new Error("Invalid catalog response");
         state.tracks=data.stems.map(track=>({...track,owner:track.owner||"Independent artist"}));
         setMode(true);
-      }catch(__){state.tracks=demoTracks;setMode(false)}
+        loadNostr();
+      }catch(__){state.tracks=demoTracks;setMode(false);fillNostr(null)}
     }
     renderTracks();
+  }
+  function fillNostr(data){
+    const label=$("#nostr-state"), detail=$("#nostr-detail"), pill=$("#nostr-pill");
+    if(!data){
+      if(label) label.textContent="STARTS WITH THE NODE";
+      if(detail) detail.textContent="Open this page from a running Satsfy node to see the NAK public key and relay status.";
+      if(pill) pill.hidden=true;
+      return;
+    }
+    const reached=(data.relays||[]).filter(relay=>relay.reachable);
+    let text="NOSTR NOT CONNECTED";
+    if(data.connected) text=`NOSTR CONNECTED · ${reached.length} RELAY${reached.length===1?"":"S"}`;
+    else if(data.pubkey) text="SIGNER READY · RELAYS QUIET";
+    else if(!data.nak) text="NAK IS NOT INSTALLED";
+    else if(!data.signer) text="SET NOSTR_SECRET_KEY";
+    if(label) label.textContent=text;
+    if(detail){
+      const pub=data.pubkey?`${data.pubkey.slice(0,8)}…${data.pubkey.slice(-4)}`:"no public key yet";
+      const lines=(data.relays||[]).map(relay=>`${relay.reachable?"●":"○"} ${relay.url}`).join(" · ");
+      detail.textContent=`${data.detail||""} ${pub}. ${lines}`.trim();
+    }
+    if(pill){
+      pill.hidden=!data.connected;
+      const name=pill.querySelector("span");
+      if(name) name.textContent=data.connected?`NOSTR ${reached.length}`:"NOSTR";
+    }
+  }
+  function loadNostr(){
+    const label=$("#nostr-state");
+    if(label && !label.dataset.live) label.textContent="CHECKING NOSTR";
+    fetch("/api/nostr",{headers:{"Accept":"application/json"},cache:"no-store"})
+      .then(async response=>{if(!response.ok)throw new Error("Nostr status unavailable");return response.json()})
+      .then(data=>{if(label) label.dataset.live="1";fillNostr(data)})
+      .catch(()=>fillNostr(null));
+  }
+  function fillList(id, rows, render){
+    const list=$(id);
+    if(!list) return;
+    list.innerHTML=rows.length?rows.map(render).join(""):"<li>None listed in this copy.</li>";
+  }
+  function fillStatus(data, nostr){
+    const title=$("#status-node-title"), copy=$("#status-node-copy"), audit=$("#status-audit-copy"), hash=$("#status-hash"), nostrLine=$("#status-nostr");
+    if(!data){
+      if(title) title.textContent="This page is not being served by a Satsfy node.";
+      if(copy) copy.textContent="Open it from a running node to see whether Lightning answered, and to compare the STATUS.txt hash.";
+      if(audit) audit.textContent="No hash is available until the node serves this page.";
+      if(hash) hash.textContent="";
+      if(nostrLine) nostrLine.textContent="";
+      ["#status-security","#status-upgrades"].forEach(id=>{const list=$(id);if(list)list.innerHTML="";});
+      return;
+    }
+    const node=data.node||{}, lightning=data.lightning||{}, auditBody=data.audit||{};
+    const lightningLine=lightning.reachable
+      ? `Lightning answered. ${lightning.alias||"node"} on ${lightning.network||node.network||"bitcoin"}${lightning.blockheight!=null?`, block ${lightning.blockheight}`:""}.`
+      : "This process is up. Core Lightning did not answer getinfo.";
+    if(title) title.textContent=`${node.name||"Satsfy"} is running.`;
+    if(copy) copy.textContent=`${lightningLine} Fee ${Number(node.fee_sats||0)} sats. Network ${node.network||"bitcoin"}.`;
+    if(audit) audit.textContent=auditBody.signed?"This copy carries a separate signature.":"This file has no separate signature. Compare this hash with a STATUS.txt you already trust.";
+    if(hash) hash.textContent=auditBody.sha256||"";
+    const relay=nostr||data.nostr||null;
+    if(nostrLine) nostrLine.textContent=relay&&relay.detail?relay.detail:(relay&&relay.connected?"Nostr relay check connected.":"Nostr relay check has not run yet.");
+    fillList("#status-security", data.security_updates||[], item=>`<li><b>${escapeHtml(item.date)}</b> ${escapeHtml(item.id)}. ${escapeHtml(item.summary)}</li>`);
+    fillList("#status-upgrades", data.app_upgrades||[], item=>`<li><b>${escapeHtml(item.version)}</b> ${escapeHtml(item.date)}. ${escapeHtml(item.summary)}</li>`);
+  }
+  function loadStatus(){
+    const title=$("#status-node-title");
+    if(title && !title.dataset.live) title.textContent="Checking this node.";
+    const statusFetch=fetch("/api/status",{headers:{"Accept":"application/json"},cache:"no-store"}).then(async response=>{if(!response.ok)throw new Error("Status unavailable");return response.json()});
+    const nostrFetch=fetch("/api/nostr",{headers:{"Accept":"application/json"},cache:"no-store"}).then(async response=>{if(!response.ok)throw new Error("Nostr status unavailable");return response.json()}).catch(()=>null);
+    Promise.all([statusFetch, nostrFetch]).then(([data, nostr])=>{
+      if(title) title.dataset.live="1";
+      fillStatus(data, nostr);
+      if(nostr) fillNostr(nostr);
+    }).catch(()=>fillStatus(null, null));
   }
   function trackById(id){return state.tracks.find(t=>String(t.id)===String(id))}
   function showPurchaseError(message){$("#purchase-body").innerHTML=`<div class="invoice-status error">${escapeHtml(message)}</div>`}
@@ -126,5 +203,7 @@
     window.addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();$("#search-input").focus()}if(e.key==='Escape'){clearInterval(streamPoll)}});
     dialog.addEventListener('close',()=>clearInterval(streamPoll));streamDialog.addEventListener('close',()=>{clearInterval(streamPoll);state.stream=null});
   }
-  wire();loadCatalog();
+  wire();loadCatalog();loadStatus();
+  window.addEventListener("hashchange",()=>{const name=location.hash.slice(1);if(pages.has(name))setPage(name)});
+  if(pages.has(location.hash.slice(1)))setPage(location.hash.slice(1));
 })();

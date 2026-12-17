@@ -10,6 +10,7 @@ See README.md before connecting a real node.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import hmac
@@ -36,6 +37,7 @@ APP_NAME = "satsfy"
 DEFAULT_DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / APP_NAME
 DEFAULT_DB = DEFAULT_DATA / "satsfy.sqlite3"
 TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_NOSTR_CACHE: dict[str, Any] = {"key": None, "at": 0.0, "body": None}
 
 
 class SatsfyError(Exception):
@@ -1194,7 +1196,7 @@ def command_serve(args: argparse.Namespace, db: sqlite3.Connection) -> None:
         print("WARNING: server is bound to a non-loopback interface. Put it behind HTTPS and a firewall before public use.", file=sys.stderr)
     print(f"Satsfy node listening at http://{host}:{port}")
     print(f"Operator fee: {fee} sats per sale, kept by {name} in this Lightning wallet.")
-    print("GET /api/node · GET /api/network · GET /api/fees · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
+    print("GET /api/node · GET /api/status · GET /STATUS.txt · GET /api/network · GET /api/fees · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
     print("Paid downloads are bearer links. Keep this server private or put it behind HTTPS/TLS.")
     try:
         httpd.serve_forever(poll_interval=0.5)
@@ -1267,11 +1269,12 @@ def make_server(args: argparse.Namespace):
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
             try:
-                if path in {"/", "/styles.css", "/frontend.js", "/README.md"}:
+                if path in {"/", "/styles.css", "/frontend.js", "/README.md", "/STATUS.txt"}:
                     static_files = {"/": ("index.html", "text/html; charset=utf-8"),
                                     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
                                     "/frontend.js": ("frontend.js", "text/javascript; charset=utf-8"),
-                                    "/README.md": ("README.md", "text/plain; charset=utf-8")}
+                                    "/README.md": ("README.md", "text/plain; charset=utf-8"),
+                                    "/STATUS.txt": ("STATUS.txt", "text/plain; charset=utf-8")}
                     filename, content_type = static_files[path]
                     data = (Path(__file__).parent / filename).read_bytes()
                     self.send_response(200)
@@ -1285,6 +1288,12 @@ def make_server(args: argparse.Namespace):
                     fee = operator_fee_sats(args)
                     self.reply_json(200, {"software": "satsfy", "name": operator_name(args), "fee_sats": fee,
                                           "network": args.network or "bitcoin", "pay_collaborators": bool(getattr(args, "pay_collaborators", False))})
+                    return
+                if path == "/api/nostr":
+                    self.reply_json(200, nostr_status())
+                    return
+                if path == "/api/status":
+                    self.reply_json(200, public_status(args))
                     return
                 if path == "/api/fees":
                     with database(db_path) as db2:
@@ -1782,6 +1791,191 @@ def command_inscribe(args: argparse.Namespace, db: sqlite3.Connection) -> None:
         )
     print(f"Recorded reveal {reveal} and inscription {inscription_id} for stem #{stem['id']} ({stem['name']}).")
     print("Those values are what ord printed. Satsfy did not re-check them on chain.")
+
+
+def configured_relays() -> list[str]:
+    raw = os.environ.get("SATSFY_NOSTR_RELAYS", "").strip()
+    if not raw:
+        raw = "wss://nos.lol,wss://relay.damus.io,wss://relay.primal.net"
+    relays: list[str] = []
+    for part in raw.split(","):
+        relay = part.strip()
+        parsed = urlparse(relay)
+        if parsed.scheme != "wss" or not parsed.hostname or parsed.username or parsed.password:
+            continue
+        if parsed.query or parsed.fragment:
+            continue
+        relays.append(relay)
+        if len(relays) == 5:
+            break
+    return relays
+
+
+def nostr_pubkey(nak: str, secret: str) -> str:
+    if not nak or not secret:
+        return ""
+    try:
+        result = subprocess.run(
+            [nak, "key", "public"],
+            input=secret + "\n",
+            text=True,
+            capture_output=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if result.returncode:
+        return ""
+    for line in result.stdout.splitlines():
+        token = line.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{64}", token):
+            return token.lower()
+    return ""
+
+
+def relay_reachable(nak: str, url: str) -> bool:
+    try:
+        result = subprocess.run(
+            [nak, "req", "-k", "1", "-l", "1", url],
+            text=True,
+            capture_output=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def nostr_status() -> dict[str, Any]:
+    """Report NAK and relay reachability. The secret key is never included."""
+    nak = shutil.which("nak") or ""
+    secret = os.environ.get("NOSTR_SECRET_KEY", "").strip()
+    relays = configured_relays()
+    cache_key = (nak, bool(secret), tuple(relays))
+    now_ts = time.time()
+    if _NOSTR_CACHE["key"] == cache_key and now_ts - float(_NOSTR_CACHE["at"]) < 45 and isinstance(_NOSTR_CACHE["body"], dict):
+        return _NOSTR_CACHE["body"]
+    pubkey = nostr_pubkey(nak, secret) if nak and secret else ""
+    if nak and relays:
+        with ThreadPoolExecutor(max_workers=len(relays)) as pool:
+            flags = list(pool.map(lambda url: relay_reachable(nak, url), relays))
+        probed = [{"url": url, "reachable": ok} for url, ok in zip(relays, flags)]
+    else:
+        probed = [{"url": url, "reachable": False} for url in relays]
+    reached = sum(1 for row in probed if row["reachable"])
+    connected = bool(pubkey) and reached > 0
+    if connected:
+        detail = "NAK derived the public key and at least one relay accepted a read."
+    elif pubkey:
+        detail = "NAK derived the public key. No configured relay answered."
+    elif nak and not secret:
+        detail = "NAK is installed. Set NOSTR_SECRET_KEY to use this node's signer."
+    elif not nak:
+        detail = "Install NAK to derive a public key and check relays."
+    else:
+        detail = "NAK could not derive a public key from NOSTR_SECRET_KEY."
+    body = {
+        "connected": connected,
+        "nak": bool(nak),
+        "signer": bool(secret),
+        "pubkey": pubkey or None,
+        "relays": probed,
+        "detail": detail,
+    }
+    _NOSTR_CACHE["key"] = cache_key
+    _NOSTR_CACHE["at"] = now_ts
+    _NOSTR_CACHE["body"] = body
+    return body
+
+
+_LIGHTNING_CACHE: dict[str, Any] = {"at": 0.0, "body": None}
+
+
+def status_document() -> bytes:
+    return (Path(__file__).resolve().parent / "STATUS.txt").read_bytes()
+
+
+def status_records(text: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Read the security and upgrade lines from STATUS.txt."""
+    section = ""
+    security: list[dict[str, str]] = []
+    upgrades: list[dict[str, str]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "SECURITY UPDATES":
+            section = "security"
+            continue
+        if line == "APP UPGRADES":
+            section = "upgrades"
+            continue
+        if not line.startswith("- ") or section not in {"security", "upgrades"}:
+            if line.isupper() and " " in line:
+                section = ""
+            continue
+        parts = [part.strip() for part in line[2:].split("|")]
+        if section == "security" and len(parts) == 3:
+            security.append({"date": parts[0], "id": parts[1], "summary": parts[2]})
+        elif section == "upgrades" and len(parts) == 3:
+            upgrades.append({"version": parts[0], "date": parts[1], "summary": parts[2]})
+    return security, upgrades
+
+
+def lightning_brief(args: argparse.Namespace) -> dict[str, Any]:
+    now_ts = time.time()
+    cached = _LIGHTNING_CACHE.get("body")
+    if isinstance(cached, dict) and now_ts - float(_LIGHTNING_CACHE["at"]) < 20:
+        return cached
+    body: dict[str, Any] = {"reachable": False}
+    if getattr(args, "rpc_file", ""):
+        try:
+            info = cln_call(args.lightning_cli, args.rpc_file, "getinfo", [], args.network, timeout=8)
+        except SatsfyError:
+            info = None
+        if isinstance(info, dict):
+            node_id = info.get("id")
+            height = info.get("blockheight")
+            body = {
+                "reachable": True,
+                "alias": info.get("alias") if isinstance(info.get("alias"), str) else "",
+                "blockheight": height if isinstance(height, int) else None,
+                "id": node_id.lower() if isinstance(node_id, str) and re.fullmatch(r"[0-9a-fA-F]{66}", node_id) else None,
+                "network": info.get("network") if isinstance(info.get("network"), str) else "",
+            }
+    _LIGHTNING_CACHE["at"] = now_ts
+    _LIGHTNING_CACHE["body"] = body
+    return body
+
+
+def public_status(args: argparse.Namespace) -> dict[str, Any]:
+    document = status_document()
+    security, upgrades = status_records(document.decode("utf-8"))
+    cached = _NOSTR_CACHE.get("body")
+    nostr = cached if isinstance(cached, dict) else {}
+    return {
+        "software": "satsfy",
+        "status_version": "1",
+        "node": {
+            "running": True,
+            "name": operator_name(args),
+            "fee_sats": operator_fee_sats(args),
+            "network": args.network or "bitcoin",
+            "pay_collaborators": bool(getattr(args, "pay_collaborators", False)),
+        },
+        "lightning": lightning_brief(args),
+        "nostr": {
+            "connected": bool(nostr.get("connected")),
+            "checked": bool(nostr),
+            "pubkey": nostr.get("pubkey"),
+            "detail": nostr.get("detail") or "Relay check has not run yet. GET /api/nostr runs it.",
+        },
+        "audit": {
+            "sha256": hashlib.sha256(document).hexdigest(),
+            "file": "/STATUS.txt",
+            "signed": False,
+        },
+        "security_updates": security,
+        "app_upgrades": upgrades,
+    }
 
 
 def command_zap_verify(args: argparse.Namespace, _db: sqlite3.Connection) -> None:

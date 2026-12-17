@@ -214,6 +214,12 @@ python3 satsfy.py nostr-publish 1 \
 
 NAK signs and publishes the release event to the relays you name. The secret key is read from the environment, not passed as a command argument or saved in Satsfy's database. Zap split tags advertise recipient weights; they do not split the Lightning invoice. Each recipient's LNURL service must support NIP-57 to issue and publish valid zap receipts.
 
+The buyer page asks `GET /api/nostr` for a status line. That call uses NAK to derive the public key from `NOSTR_SECRET_KEY` and asks each `wss://` relay in `SATSFY_NOSTR_RELAYS` for one kind-1 note. The default relays are `wss://nos.lol`, `wss://relay.damus.io`, and `wss://relay.primal.net`. The response says connected only when the public key is present and at least one relay accepts the read. It never includes the secret key. Publishing a release is still the separate `nostr-publish` command.
+
+On a phone-width window the same page uses a bottom tab bar, a single column of stems, and full-screen invoice dialogs.
+
+A running node also serves `STATUS.txt` and `GET /api/status`. The file is the public copy of the security notes and app upgrades for this build. The JSON repeats those lists, names the operator, fee, and network, and says whether Core Lightning answered `getinfo`. `audit.sha256` is SHA-256 of the file that node is serving, and the same bytes are at `/STATUS.txt`. The file has no separate signature. Compare the hash with a copy you already trust. `GET /api/status` does not probe relays. The Status tab calls `GET /api/nostr` for that line.
+
 ## Local production sessions
 
 The terminal can keep a request queue while you work on a live session:
@@ -263,11 +269,28 @@ Core Lightning has its own transport encryption. Satsfy does not reimplement tha
 
 ## What is and is not implemented
 
-**Working in this version:** SQLite music catalog, file hashing, royalty-plan validation and per-invoice split snapshots, derivative lineage, optional local preview/playback, Core Lightning invoice creation and status checking, payment-confirmed accounting credits, an operator fee paid to the node's own Lightning wallet, keysend of collaborator credits whose destination is a compressed pubkey when `--pay-collaborators` is set, relayed sales that pay the origin invoice and keep the relay fee, a held/refund path when that onward payment fails, gated full-stem downloads, sequential paid preview chunks, a buyer page that lists peer catalogs and can buy or refund through this node, local and token-authenticated production request queues, local MusicGen variation generation when AudioCraft is installed, Nostr release drafts and optional NAK signing/publishing with zap split tags, NIP-57 description-hash checks with optional NAK signature checks, `ord` inscription when you pass `--commit`, and manually recorded provenance references.
+Working in this version:
 
-**Still requiring connected services or additional work:** hold-invoice drip streaming (this build uses separate, ordinary invoices per chunk); payouts to destinations that are not compressed pubkeys; LND or LNbits adapters; Nostr direct messages; an independent check that an inscription is in a block; Taproot Assets mint/send; ZK proofs; and a TLS/reverse-proxy deployment. Live sessions accept authenticated text requests but do not tie them to zap receipts. The buyer page does not upload audio. Adding a stem stays a terminal command.
+- SQLite catalog, SHA-256 file hashes, royalty plans, and derivative lineage
+- Core Lightning invoices, paid downloads, and paid preview chunks
+- An operator fee kept in this node's wallet
+- Keysend of a collaborator credit when the destination is a compressed pubkey and `--pay-collaborators` is set
+- Relayed sales, including a hold and one full refund when the origin is not paid
+- A buyer page with a phone layout, peer catalogs, and refund invoices
+- Nostr relay status through NAK, plus `STATUS.txt` and `GET /api/status`
+- Optional NAK release notes, `zap-verify`, `ord` inscription with `--commit`, MusicGen variations, and token-gated session requests
 
-The license field is informational and does not create or enforce a legal license. Confirm you have rights to publish each file and write explicit license terms before making a stem public.
+Not in this version:
+
+- Hold-invoice drip streaming. Each preview chunk is its own invoice.
+- Payouts to a destination that is not a compressed pubkey
+- LND, LNbits, Taproot Assets, ZK proofs, and Nostr direct messages
+- A check that an inscription is in a block
+- TLS. Put a reverse proxy in front if you expose the node.
+- Uploads from the buyer page. Add a stem in the terminal.
+- Zap receipts tied to live-session requests
+
+The license field is a note. It does not create or enforce a legal license. Confirm you have rights to the file before you publish it.
 
 ## Development
 
