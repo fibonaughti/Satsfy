@@ -55,6 +55,7 @@ SECURITY UPDATES
 - 2026-12-17 | relay-hold | A relay that cannot pay the origin holds the sale. One refund of the full amount the buyer paid can be sent. A second refund is refused.
 - 2026-12-17 | download-token | A paid download link is a random bearer token. The database stores only its SHA-256.
 - 2026-12-17 | amount-parse | A Core Lightning amount such as 200000msat is accepted as a paid invoice.
+- 2026-12-17 | pass-token | A pass play link is a random bearer token. The database stores only its SHA-256.
 
 APP UPGRADES
 

@@ -156,6 +156,14 @@ class BuyerApiTests(unittest.TestCase):
         status, _payload, raw, _kind = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"Own your sounds", raw)
+        self.assertIn(b"GET A PASS", raw)
+        self.assertIn(b"Include AI songs", raw)
+        self.assertIn(b"player-audio", raw)
+        status, node, _raw, _kind = self.request("GET", "/api/node")
+        self.assertEqual(status, 200)
+        self.assertEqual(node["subscription"], {"offered": False, "price_sats": 0, "days": 0})
+        status, missing_pass, _raw, _kind = self.request("POST", "/api/subscribe", b"")
+        self.assertEqual(status, 404, missing_pass)
         status, catalog, _raw, _kind = self.request("GET", "/api/stems")
         self.assertEqual(status, 200)
         self.assertEqual([row["name"] for row in catalog["stems"]], ["Velvet Kick"])
@@ -366,6 +374,42 @@ class PublicStatusTests(unittest.TestCase):
                 httpd.server_close()
                 satsfy._LIGHTNING_CACHE.update(at=0.0, body=None)
                 satsfy._NOSTR_CACHE.update(key=None, at=0.0, body=None)
+
+
+class MakerTests(unittest.TestCase):
+    def test_a_generator_name_is_ai_and_silence_stays_unstated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plain = root / "plain.wav"
+            write_wav(plain)
+            self.assertEqual(satsfy.generator_marks(plain), [])
+            marked = root / "marked.wav"
+            write_wav(marked)
+            marked.write_bytes(marked.read_bytes() + b"\nSuno AI\n")
+            self.assertEqual(satsfy.generator_marks(marked), ["Suno"])
+            ordinary = root / "ordinary.wav"
+            write_wav(ordinary)
+            ordinary.write_bytes(ordinary.read_bytes() + b" audio data ")
+            self.assertEqual(satsfy.generator_marks(ordinary), [])
+        self.assertEqual(satsfy.resolve_maker(None, ["Suno"]), ("ai", "File text names Suno."))
+        human, note = satsfy.resolve_maker("human", ["Suno"])
+        self.assertEqual(human, "human")
+        self.assertIn("Artist says a person made this stem.", note)
+        self.assertIn("Suno", note)
+        self.assertEqual(satsfy.resolve_maker(None, []), ("undeclared", ""))
+        db_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(db_dir.cleanup)
+        db_path = Path(db_dir.name) / "maker.sqlite3"
+        audio = Path(db_dir.name) / "marked.wav"
+        write_wav(audio)
+        audio.write_bytes(audio.read_bytes() + b"\nCreated with Suno\n")
+        code, output = run("--db", str(db_path), "add", str(audio), "--name", "Marked tone", "--price", "25", "--publish")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Maker: ai.", output)
+        with satsfy.database(db_path) as db:
+            row = db.execute("SELECT maker,maker_detail FROM stems WHERE name='Marked tone'").fetchone()
+        self.assertEqual(row["maker"], "ai")
+        self.assertIn("Suno", row["maker_detail"])
 
 
 class Bolt11Tests(unittest.TestCase):
@@ -794,6 +838,140 @@ class ReceiptAndInscriptionTests(unittest.TestCase):
             self.assertIn("Nothing was recorded", output)
             row = sqlite3.connect(db).execute("SELECT txid, inscription_id FROM provenance").fetchone()
             self.assertEqual(row, (reveal, inscription))
+
+
+class SubscriptionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db = self.root / "satsfy.sqlite3"
+        self.rpc = self.root / "lightning.json"
+        self.audio = self.root / "kick.wav"
+        write_wav(self.audio, seconds=1.2)
+        code, output = run(
+            "--db", str(self.db), "add", str(self.audio), "--name", "Velvet Kick",
+            "--price", "200", "--owner", "Fibonaughti", "--splits", "Fibonaughti=70,Producer=30", "--publish",
+        )
+        self.assertEqual(code, 0, output)
+        hidden = self.root / "private.wav"
+        write_wav(hidden)
+        code, _output = run("--db", str(self.db), "add", str(hidden), "--name", "Private Take", "--price", "50", "--owner", "Fibonaughti")
+        self.assertEqual(code, 0)
+        args = satsfy.build_parser().parse_args([
+            "--db", str(self.db),
+            "--lightning-cli", str(FAKE_CLI),
+            "--rpc-file", str(self.rpc),
+            "--operator-fee", "10",
+            "--network", "regtest",
+            "serve", "--port", "0", "--subscription-sats", "1000", "--subscription-days", "30",
+        ])
+        self.httpd = satsfy.make_server(args)
+        self.addCleanup(self.httpd.server_close)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        last_error: Exception | None = None
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(self.base + "/api/node", timeout=2).close()
+                return
+            except Exception as exc:
+                last_error = exc
+                time.sleep(0.05)
+        self.fail(f"server did not start: {last_error}")
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.thread.join(timeout=3)
+
+    def request(self, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict, bytes]:
+        req = urllib.request.Request(self.base + path, data=body, method=method, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                raw = response.read()
+                content_type = response.headers.get("Content-Type", "")
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            content_type = exc.headers.get("Content-Type", "")
+            payload = json.loads(raw.decode()) if "json" in content_type else {}
+            return exc.code, payload, raw
+        payload = json.loads(raw.decode()) if "json" in content_type else {}
+        return status, payload, raw
+
+    def mark_paid(self, payment_hash: str) -> None:
+        state = json.loads(self.rpc.read_text(encoding="utf-8"))
+        matched = [row for row in state["invoices"] if row["payment_hash"] == payment_hash]
+        self.assertEqual(len(matched), 1)
+        matched[0]["status"] = "paid"
+        matched[0]["amount_received_msat"] = 1_000_000
+        matched[0]["paid_at"] = int(time.time())
+        temporary = self.rpc.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state), encoding="utf-8")
+        temporary.replace(self.rpc)
+
+    def test_offer_stays_off_at_price_zero(self) -> None:
+        off = type("Args", (), {"subscription_sats": 0, "subscription_days": 30})()
+        self.assertEqual(satsfy.subscription_offer(off), {"offered": False, "price_sats": 0, "days": 0})
+        bad = type("Args", (), {"subscription_sats": -1, "subscription_days": 30})()
+        with self.assertRaises(satsfy.SatsfyError):
+            satsfy.subscription_offer(bad)
+
+    def test_a_paid_pass_plays_published_stems_and_skips_royalties(self) -> None:
+        status, node, _raw = self.request("GET", "/api/node")
+        self.assertEqual(status, 200)
+        self.assertEqual(node["subscription"], {"offered": True, "price_sats": 1000, "days": 30})
+        status, network, _raw = self.request("GET", "/api/network")
+        self.assertEqual(network["node"]["subscription"]["offered"], True)
+        status, invoice, _raw = self.request("POST", "/api/subscribe", b"")
+        self.assertEqual(status, 201, invoice)
+        self.assertEqual(invoice["kind"], "pass")
+        self.assertEqual(invoice["amount_sats"], 1000)
+        self.assertEqual(invoice["days"], 30)
+        self.assertEqual(satsfy.bolt11_amount_msat(invoice["bolt11"]), 1_000_000)
+        status, waiting, _raw = self.request("GET", invoice["status_url"])
+        self.assertEqual(waiting["status"], "unpaid")
+        self.assertNotIn("token", waiting)
+        self.mark_paid(invoice["payment_hash"])
+        status, paid, _raw = self.request("GET", invoice["status_url"])
+        self.assertEqual(status, 200, paid)
+        self.assertEqual(paid["status"], "paid")
+        self.assertEqual(paid["kind"], "pass")
+        token = paid["token"]
+        self.assertGreaterEqual(len(token), 32)
+        self.assertNotIn(token, self.db.read_text(encoding="utf-8", errors="ignore"))
+        status, _payload, audio = self.request("GET", f"/api/passes/play/1/{token}")
+        self.assertEqual(status, 200)
+        self.assertEqual(audio, self.audio.read_bytes())
+        status, _payload, ranged = self.request("GET", f"/api/passes/play/1/{token}", headers={"Range": "bytes=0-15"})
+        self.assertEqual(status, 206)
+        self.assertEqual(ranged, self.audio.read_bytes()[:16])
+        status, again, _raw = self.request("GET", invoice["status_url"])
+        self.assertNotEqual(again["token"], token)
+        status, _payload, second = self.request("GET", f"/api/passes/play/1/{again['token']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(second, self.audio.read_bytes())
+        status, hidden, _raw = self.request("GET", f"/api/passes/play/2/{token}")
+        self.assertEqual(status, 404, hidden)
+        status, missing, _raw = self.request("GET", f"/api/passes/play/99/{token}")
+        self.assertEqual(status, 404, missing)
+        status, denied, _raw = self.request("GET", "/api/passes/play/1/" + ("a" * 32))
+        self.assertEqual(status, 403, denied)
+        code, credits = run("--db", str(self.db), "credits")
+        self.assertEqual(code, 0, credits)
+        self.assertIn("No confirmed payments", credits)
+        code, listed = run("--db", str(self.db), "invoices")
+        self.assertEqual(code, 0, listed)
+        self.assertIn("No Lightning invoices", listed)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE passes SET expires_at=1 WHERE payment_hash=?", (invoice["payment_hash"],))
+        status, ended, _raw = self.request("GET", invoice["status_url"])
+        self.assertEqual(ended.get("expired"), True)
+        self.assertNotIn("token", ended)
+        status, stale, _raw = self.request("GET", f"/api/passes/play/1/{token}")
+        self.assertEqual(status, 403, stale)
 
 
 if __name__ == "__main__":

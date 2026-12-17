@@ -211,6 +211,23 @@ def connect(db_path: Path) -> sqlite3.Connection:
         expires_at INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS passes (
+        id INTEGER PRIMARY KEY,
+        label TEXT NOT NULL UNIQUE,
+        payment_hash TEXT NOT NULL UNIQUE,
+        bolt11 TEXT NOT NULL,
+        amount_msat INTEGER NOT NULL CHECK(amount_msat > 0),
+        days INTEGER NOT NULL CHECK(days > 0),
+        status TEXT NOT NULL CHECK(status IN ('unpaid','paid','expired')),
+        expires_at INTEGER,
+        created_at TEXT NOT NULL,
+        paid_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS pass_grants (
+        token_hash TEXT PRIMARY KEY,
+        pass_id INTEGER NOT NULL REFERENCES passes(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL
+      );
     """)
     # Upgrade databases created by earlier Satsfy builds.
     columns = {row[1] for row in db.execute("PRAGMA table_info(stems)")}
@@ -227,6 +244,10 @@ def connect(db_path: Path) -> sqlite3.Connection:
         db.execute("ALTER TABLE invoices ADD COLUMN operator_fee_msat INTEGER NOT NULL DEFAULT 0")
     if "operator_name" not in invoice_columns:
         db.execute("ALTER TABLE invoices ADD COLUMN operator_name TEXT NOT NULL DEFAULT ''")
+    if "maker" not in columns:
+        db.execute("ALTER TABLE stems ADD COLUMN maker TEXT NOT NULL DEFAULT 'undeclared'")
+    if "maker_detail" not in columns:
+        db.execute("ALTER TABLE stems ADD COLUMN maker_detail TEXT NOT NULL DEFAULT ''")
     session_columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
     if "access_hash" not in session_columns:
         db.execute("ALTER TABLE sessions ADD COLUMN access_hash TEXT")
@@ -307,9 +328,65 @@ def format_amount(msat: int) -> str:
     return f"{msat / 1000:.3f} sats"
 
 
+_MAKERS = {"human", "ai", "hybrid", "undeclared"}
+_GENERATOR_PATTERNS = (
+    (re.compile(r"(?<![a-z])suno(?![a-z])"), "Suno"),
+    (re.compile(r"(?<![a-z])udio(?![a-z])"), "Udio"),
+    (re.compile(r"musicgen"), "MusicGen"),
+    (re.compile(r"audiocraft"), "AudioCraft"),
+    (re.compile(r"stable audio"), "Stable Audio"),
+    (re.compile(r"riffusion"), "Riffusion"),
+    (re.compile(r"(?<![a-z])aiva(?![a-z])"), "AIVA"),
+    (re.compile(r"(?<![a-z])boomy(?![a-z])"), "Boomy"),
+    (re.compile(r"soundraw"), "Soundraw"),
+    (re.compile(r"(?<![a-z])mubert(?![a-z])"), "Mubert"),
+)
+
+
+def file_printable(path: Path) -> str:
+    """Return short ASCII runs from the ends of a file. This is not a hash."""
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        head = handle.read(262_144)
+        tail = b""
+        if size > 262_144:
+            handle.seek(max(0, size - 65_536))
+            tail = handle.read(65_536)
+    blobs = re.findall(rb"[\x20-\x7e]{4,}", head + b"\n" + tail)
+    return b" ".join(blobs[:4000])[:200_000].decode("ascii", "ignore").lower()
+
+
+def generator_marks(path: Path) -> list[str]:
+    """Name generators whose text appears in the file. No match is not proof a person made it."""
+    if not path.is_file():
+        return []
+    text = file_printable(path)
+    found: list[str] = []
+    for pattern, name in _GENERATOR_PATTERNS:
+        if pattern.search(text) and name not in found:
+            found.append(name)
+    return found
+
+
+def resolve_maker(declared: str | None, marks: list[str]) -> tuple[str, str]:
+    if declared is not None and declared not in {"human", "ai", "hybrid"}:
+        raise SatsfyError("Maker must be human, ai, or hybrid.")
+    evidence = f"File text names {', '.join(marks)}." if marks else ""
+    if declared == "human":
+        return "human", f"Artist says a person made this stem. {evidence}".strip()
+    if declared == "hybrid":
+        return "hybrid", f"Artist says this stem mixes a person and AI. {evidence}".strip()
+    if declared == "ai":
+        return "ai", evidence or "Artist says this stem was made with AI."
+    if marks:
+        return "ai", evidence
+    return "undeclared", ""
+
+
 def create_stem(db: sqlite3.Connection, path: Path, name: str, price: int,
                 owner: str, split_spec: str | None, parent_id: int | None = None,
-                license_text: str = "Personal use only; contact artist for licensing.", published: bool = False) -> int:
+                license_text: str = "Personal use only; contact artist for licensing.", published: bool = False,
+                maker: str = "undeclared", maker_detail: str = "") -> int:
     path = path.expanduser().resolve()
     if not path.is_file():
         raise SatsfyError(f"Audio file does not exist: {path}")
@@ -317,11 +394,15 @@ def create_stem(db: sqlite3.Connection, path: Path, name: str, price: int,
         raise SatsfyError("Price must be a positive number of sats.")
     if not name.strip():
         raise SatsfyError("Stem name cannot be empty.")
+    if maker not in _MAKERS:
+        raise SatsfyError("Maker must be human, ai, hybrid, or undeclared.")
     if parent_id is not None:
         get_stem(db, parent_id)
     entries = parse_splits(split_spec or f"{owner}=100")
-    cur = db.execute("INSERT INTO stems(name,path,sha256,price_sats,published,license,owner,parent_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                     (name.strip(), str(path), digest_file(path), price, int(published), license_text, owner.strip(), parent_id, now()))
+    cur = db.execute(
+        "INSERT INTO stems(name,path,sha256,price_sats,published,license,owner,parent_id,created_at,maker,maker_detail) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (name.strip(), str(path), digest_file(path), price, int(published), license_text, owner.strip(), parent_id, now(), maker, maker_detail[:240]),
+    )
     stem_id = int(cur.lastrowid)
     save_splits(db, stem_id, entries)
     return stem_id
@@ -330,29 +411,33 @@ def create_stem(db: sqlite3.Connection, path: Path, name: str, price: int,
 def command_add(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     path = Path(args.path)
     name = args.name or path.stem.replace("_", " ").replace("-", " ")
-    stem_id = create_stem(db, path, name, args.price, args.owner, args.splits, license_text=args.license, published=args.publish)
+    maker, detail = resolve_maker(getattr(args, "maker", None), generator_marks(path))
+    stem_id = create_stem(db, path, name, args.price, args.owner, args.splits, license_text=args.license, published=args.publish, maker=maker, maker_detail=detail)
     print(f"Added stem #{stem_id}: {name}")
     print(f"SHA-256: {get_stem(db, stem_id)['sha256']}")
+    print(f"Maker: {maker}. {detail}".rstrip())
 
 
 def command_derive(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     parent = get_stem(db, args.from_id)
     path = Path(args.path)
     name = args.name or path.stem.replace("_", " ").replace("-", " ")
-    stem_id = create_stem(db, path, name, args.price, args.owner, args.splits, args.from_id, args.license, args.publish)
+    maker, detail = resolve_maker(getattr(args, "maker", None), generator_marks(path))
+    stem_id = create_stem(db, path, name, args.price, args.owner, args.splits, args.from_id, args.license, args.publish, maker, detail)
     print(f"Added derivative #{stem_id}: {name} (source stem #{parent['id']}: {parent['name']})")
+    print(f"Maker: {maker}. {detail}".rstrip())
 
 
 def command_list(_args: argparse.Namespace, db: sqlite3.Connection) -> None:
-    rows = db.execute("SELECT id,name,price_sats,sha256,parent_id,published FROM stems ORDER BY id").fetchall()
+    rows = db.execute("SELECT id,name,price_sats,sha256,parent_id,published,maker FROM stems ORDER BY id").fetchall()
     if not rows:
         print("Your library is empty. Add a stem with: satsfy add <audio-file> --price 100")
         return
-    print(f"{'ID':>4}  {'PRICE':>12}  {'MARKET':<8}  {'NAME':<32}  {'SHA-256':<16}  SOURCE")
+    print(f"{'ID':>4}  {'PRICE':>12}  {'MARKET':<8}  {'MAKER':<11}  {'NAME':<32}  {'SHA-256':<16}  SOURCE")
     for r in rows:
         source = f"#{r['parent_id']}" if r['parent_id'] else "—"
         market = "public" if r["published"] else "private"
-        print(f"{r['id']:>4}  {r['price_sats']:>9} sats  {market:<8}  {r['name'][:32]:<32}  {r['sha256'][:16]}  {source}")
+        print(f"{r['id']:>4}  {r['price_sats']:>9} sats  {market:<8}  {(r['maker'] or 'undeclared'):<11}  {r['name'][:32]:<32}  {r['sha256'][:16]}  {source}")
 
 
 def command_show(args: argparse.Namespace, db: sqlite3.Connection) -> None:
@@ -362,6 +447,9 @@ def command_show(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     print(f"  Price: {stem['price_sats']} sats (invoice amount; no invoice created yet)")
     print(f"  Marketplace: {'published' if stem['published'] else 'private'}")
     print(f"  License: {stem['license']}")
+    print(f"  Maker: {stem['maker'] if 'maker' in stem.keys() else 'undeclared'}")
+    if stem["maker_detail"] if "maker_detail" in stem.keys() else "":
+        print(f"  Maker note: {stem['maker_detail']}")
     print(f"  SHA-256: {stem['sha256']}")
     print(f"  Created: {stem['created_at']}")
     if stem['parent_id']:
@@ -544,6 +632,18 @@ def bolt11_with_description_hash(hrp: str, digest: bytes) -> str:
     return bech32_encode(hrp.lower(), data)
 
 
+def subscription_offer(args: argparse.Namespace) -> dict[str, Any]:
+    price = getattr(args, "subscription_sats", 0)
+    days = getattr(args, "subscription_days", 30)
+    if isinstance(price, bool) or not isinstance(price, int) or price < 0 or price > 1_000_000:
+        raise SatsfyError("Subscription price must be from 0 to 1,000,000 sats.")
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 365:
+        raise SatsfyError("Subscription length must be from 1 to 365 days.")
+    if price == 0:
+        return {"offered": False, "price_sats": 0, "days": 0}
+    return {"offered": True, "price_sats": price, "days": days}
+
+
 def operator_fee_sats(args: argparse.Namespace) -> int:
     fee = getattr(args, "operator_fee", 0)
     if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0 or fee > 1_000_000:
@@ -596,6 +696,61 @@ def create_stem_invoice(db: sqlite3.Connection, args: argparse.Namespace, stem: 
         snapshot_invoice_splits(db, int(cur.lastrowid), stem["id"])
     return {"stem_id": int(stem["id"]), "stem_price_sats": int(stem["price_sats"]), "operator_fee_sats": fee,
             "amount_sats": total, "bolt11": bolt11, "payment_hash": payment_hash, "status_url": f"/api/invoices/{payment_hash}"}
+
+
+def create_pass_invoice(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
+    """One invoice for play access on this node. It does not split stem royalties."""
+    offer = subscription_offer(args)
+    if not offer["offered"]:
+        raise SatsfyError("This node is not offering a pass.")
+    total = int(offer["price_sats"])
+    days = int(offer["days"])
+    label = f"satsfy_pass_{uuid.uuid4().hex[:16]}"
+    description = f"Satsfy pass {days} days"[:120]
+    invoice = cln_call(args.lightning_cli, args.rpc_file, "invoice",
+                       [f"amount_msat={total}sat", f"label={label}", f"description={description}", f"expiry={args.invoice_expiry}"], args.network)
+    bolt11, payment_hash = checked_invoice(invoice, total)
+    with db:
+        db.execute(
+            "INSERT INTO passes(label,payment_hash,bolt11,amount_msat,days,status,created_at) VALUES(?,?,?,?,?,'unpaid',?)",
+            (label, payment_hash, bolt11, total * 1000, days, now()),
+        )
+    return {"kind": "pass", "amount_sats": total, "days": days, "bolt11": bolt11,
+            "payment_hash": payment_hash, "status_url": f"/api/passes/{payment_hash}"}
+
+
+def settle_pass(db: sqlite3.Connection, args: argparse.Namespace, local: sqlite3.Row) -> dict[str, Any]:
+    remote = get_remote_invoice(args, local)
+    if not remote:
+        raise SatsfyError("Invoice is missing from the configured Lightning node.")
+    status = remote.get("status")
+    if status == "paid":
+        try:
+            received = parse_msat(remote.get("amount_received_msat"))
+        except SatsfyError as exc:
+            raise SatsfyError(f"Node returned an invalid received amount for {local['label']}.") from exc
+        if received < int(local["amount_msat"]):
+            raise SatsfyError("Paid amount is smaller than the pass price.")
+        if local["status"] != "paid":
+            expires = int(time.time()) + int(local["days"]) * 86400
+            with db:
+                db.execute("UPDATE passes SET status='paid',paid_at=?,expires_at=? WHERE id=? AND status='unpaid'", (now(), expires, local["id"]))
+            local = db.execute("SELECT * FROM passes WHERE id=?", (local["id"],)).fetchone()
+        expires_at = int(local["expires_at"] or 0)
+        if expires_at < int(time.time()):
+            return {"status": "paid", "kind": "pass", "expired": True, "expires_at": expires_at, "days": int(local["days"])}
+        token = secrets_token()
+        with db:
+            db.execute("INSERT INTO pass_grants(token_hash,pass_id,created_at) VALUES(?,?,?)",
+                       (hashlib.sha256(token.encode()).hexdigest(), local["id"], now()))
+        return {"status": "paid", "kind": "pass", "received_msat": received, "token": token,
+                "expires_at": expires_at, "days": int(local["days"])}
+    if status in ("unpaid", "expired"):
+        if status == "expired":
+            with db:
+                db.execute("UPDATE passes SET status='expired' WHERE id=? AND status='unpaid'", (local["id"],))
+        return {"status": status, "kind": "pass", "amount_sats": int(local["amount_msat"]) // 1000, "days": int(local["days"])}
+    raise SatsfyError("Lightning node returned an unknown invoice status.")
 
 
 def command_invoice(args: argparse.Namespace, db: sqlite3.Connection) -> None:
@@ -1195,6 +1350,9 @@ def command_serve(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: server is bound to a non-loopback interface. Put it behind HTTPS and a firewall before public use.", file=sys.stderr)
     print(f"Satsfy node listening at http://{host}:{port}")
+    offer = subscription_offer(args)
+    if offer["offered"]:
+        print(f"Pass: {offer['price_sats']} sats for {offer['days']} days of play on this node's published stems. The pass does not split stem royalties.")
     print(f"Operator fee: {fee} sats per sale, kept by {name} in this Lightning wallet.")
     print("GET /api/node · GET /api/status · GET /STATUS.txt · GET /api/network · GET /api/fees · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
     print("Paid downloads are bearer links. Keep this server private or put it behind HTTPS/TLS.")
@@ -1220,6 +1378,7 @@ def make_server(args: argparse.Namespace):
         raise SatsfyError("Invoice expiry must be at least 60 seconds.")
     if not 1 <= args.stream_chunk_seconds <= 60:
         raise SatsfyError("Stream chunk length must be 1–60 seconds.")
+    subscription_offer(args)
     if args.stream_chunk_price < 1:
         raise SatsfyError("Stream chunk price must be at least 1 sat.")
     if args.rate_limit < 1:
@@ -1287,7 +1446,8 @@ def make_server(args: argparse.Namespace):
                 if path == "/api/node":
                     fee = operator_fee_sats(args)
                     self.reply_json(200, {"software": "satsfy", "name": operator_name(args), "fee_sats": fee,
-                                          "network": args.network or "bitcoin", "pay_collaborators": bool(getattr(args, "pay_collaborators", False))})
+                                          "network": args.network or "bitcoin", "pay_collaborators": bool(getattr(args, "pay_collaborators", False)),
+                                          "subscription": subscription_offer(args)})
                     return
                 if path == "/api/nostr":
                     self.reply_json(200, nostr_status())
@@ -1303,7 +1463,7 @@ def make_server(args: argparse.Namespace):
                 if path == "/api/network":
                     fee = operator_fee_sats(args)
                     with database(db_path) as db2:
-                        local_rows = db2.execute("SELECT id,name,price_sats,sha256,license,owner FROM stems WHERE published=1 ORDER BY id").fetchall()
+                        local_rows = db2.execute("SELECT id,name,price_sats,sha256,license,owner,maker,maker_detail FROM stems WHERE published=1 ORDER BY id").fetchall()
                         peers = db2.execute("SELECT id,base_url FROM peers ORDER BY id").fetchall()
                     peer_views = []
                     for peer in peers:
@@ -1317,19 +1477,19 @@ def make_server(args: argparse.Namespace):
                         except SatsfyError as exc:
                             view["error"] = str(exc)
                         peer_views.append(view)
-                    self.reply_json(200, {"node": {"name": operator_name(args), "fee_sats": fee},
+                    self.reply_json(200, {"node": {"name": operator_name(args), "fee_sats": fee, "subscription": subscription_offer(args)},
                                           "stems": [public_stem(row, fee) for row in local_rows], "peers": peer_views})
                     return
                 if path == "/api/stems":
                     fee = operator_fee_sats(args)
                     with database(db_path) as db2:
-                        stems = db2.execute("SELECT id,name,price_sats,sha256,license,owner FROM stems WHERE published=1 ORDER BY id").fetchall()
+                        stems = db2.execute("SELECT id,name,price_sats,sha256,license,owner,maker,maker_detail FROM stems WHERE published=1 ORDER BY id").fetchall()
                     self.reply_json(200, {"stems": [public_stem(row, fee) for row in stems]})
                     return
                 match = re.fullmatch(r"/api/stems/(\d+)", path)
                 if match:
                     with database(db_path) as db2:
-                        stem = db2.execute("SELECT id,name,price_sats,sha256,license,owner FROM stems WHERE id=? AND published=1", (int(match.group(1)),)).fetchone()
+                        stem = db2.execute("SELECT id,name,price_sats,sha256,license,owner,maker,maker_detail FROM stems WHERE id=? AND published=1", (int(match.group(1)),)).fetchone()
                     if not stem:
                         self.reply_json(404, {"error": "Stem not found."}); return
                     self.reply_json(200, public_stem(stem, operator_fee_sats(args))); return
@@ -1387,6 +1547,34 @@ def make_server(args: argparse.Namespace):
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     self.wfile.write(data)
+                    return
+                match = re.fullmatch(r"/api/passes/([0-9a-fA-F]{64})", path)
+                if match:
+                    with database(db_path) as db2:
+                        local = db2.execute("SELECT * FROM passes WHERE payment_hash=?", (match.group(1).lower(),)).fetchone()
+                        if not local:
+                            self.reply_json(404, {"error": "Pass invoice not found."}); return
+                        self.reply_json(200, settle_pass(db2, args, local))
+                    return
+                match = re.fullmatch(r"/api/passes/play/(\d+)/([A-Za-z0-9_-]{32,64})", path)
+                if match:
+                    token_hash = hashlib.sha256(match.group(2).encode()).hexdigest()
+                    with database(db_path) as db2:
+                        grant = db2.execute(
+                            "SELECT p.expires_at,p.status FROM pass_grants g JOIN passes p ON p.id=g.pass_id WHERE g.token_hash=?",
+                            (token_hash,),
+                        ).fetchone()
+                        stem = db2.execute("SELECT path,sha256,published FROM stems WHERE id=?", (int(match.group(1)),)).fetchone()
+                    if not grant or grant["status"] != "paid" or int(grant["expires_at"] or 0) < int(time.time()):
+                        self.reply_json(403, {"error": "Pass is invalid or expired."}); return
+                    if not stem or not stem["published"]:
+                        self.reply_json(404, {"error": "Stem not found."}); return
+                    source = Path(stem["path"])
+                    if not source.is_file():
+                        self.reply_json(410, {"error": "The source file is no longer available."}); return
+                    if not hmac.compare_digest(digest_file(source), stem["sha256"]):
+                        self.reply_json(409, {"error": "The source file has changed since it was cataloged."}); return
+                    self.send_audio(source)
                     return
                 match = re.fullmatch(r"/api/invoices/([0-9a-fA-F]{64})", path)
                 if match:
@@ -1486,6 +1674,53 @@ def make_server(args: argparse.Namespace):
                 self.reply_json(503, {"error": str(e)})
             except (OSError, sqlite3.Error) as e:
                 self.reply_error(e)
+
+        def send_audio(self, source: Path) -> None:
+            types = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".flac": "audio/flac", ".ogg": "audio/ogg", ".m4a": "audio/mp4"}
+            size = source.stat().st_size
+            start, end = 0, max(0, size - 1)
+            status = 200
+            header = self.headers.get("Range", "")
+            if header.startswith("bytes=") and size:
+                piece = header[6:].split(",", 1)[0].strip()
+                left, _, right = piece.partition("-")
+                try:
+                    if left:
+                        start = int(left)
+                        end = int(right) if right else size - 1
+                    elif right:
+                        start = max(0, size - int(right))
+                        end = size - 1
+                    else:
+                        raise ValueError
+                except ValueError:
+                    start, end = 0, -1
+                if start < 0 or start >= size or end < start:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                end = min(end, size - 1)
+                status = 206
+            length = 0 if size == 0 else end - start + 1
+            self.send_response(status)
+            self.send_header("Content-Type", types.get(source.suffix.lower(), "application/octet-stream"))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            with source.open("rb") as handle:
+                handle.seek(start)
+                remaining = length
+                while remaining:
+                    block = handle.read(min(1024 * 1024, remaining))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
@@ -1627,6 +1862,20 @@ def make_server(args: argparse.Namespace):
                     self.reply_json(503, {"error": str(exc)})
                 except (OSError, sqlite3.Error) as exc:
                     self.reply_error(exc)
+                return
+            if post_path == "/api/subscribe":
+                if self.limited():
+                    self.reply_json(429, {"error": "Request rate limit reached. Try again later."}); return
+                try:
+                    offer = subscription_offer(args)
+                    if not offer["offered"]:
+                        self.reply_json(404, {"error": "This node is not offering a pass."}); return
+                    with database(db_path) as db2:
+                        self.reply_json(201, create_pass_invoice(db2, args))
+                except SatsfyError as e:
+                    self.reply_json(503, {"error": str(e)})
+                except (OSError, sqlite3.Error) as e:
+                    self.reply_error(e)
                 return
             match = re.fullmatch(r"/api/stems/(\d+)/invoice", post_path)
             if not match:
@@ -1960,6 +2209,7 @@ def public_status(args: argparse.Namespace) -> dict[str, Any]:
             "fee_sats": operator_fee_sats(args),
             "network": args.network or "bitcoin",
             "pay_collaborators": bool(getattr(args, "pay_collaborators", False)),
+            "subscription": subscription_offer(args),
         },
         "lightning": lightning_brief(args),
         "nostr": {
@@ -2171,7 +2421,8 @@ def command_generate(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     split_spec = ",".join(f"{row['recipient']}={row['basis_points']/100:.2f}" + (f"@{row['destination']}" if row['destination'] else "") for row in parent_splits)
     child_id = create_stem(db, output, args.name or f"{parent['name']} variation", args.price,
                            parent['owner'], split_spec, args.id,
-                           "Derivative created with local MusicGen; source stem attribution retained.", args.publish)
+                           "Derivative created with local MusicGen; source stem attribution retained.", args.publish,
+                           "ai", f"Created by this node's MusicGen command ({args.model}).")
     print(f"Created MusicGen derivative #{child_id} from stem #{args.id}: {output}")
 
 
@@ -2198,10 +2449,12 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("path"); add.add_argument("--name"); add.add_argument("--price", type=int, required=True)
     add.add_argument("--owner", default="Artist"); add.add_argument("--splits", help="e.g. Artist=70,Producer=20,Engineer=10")
     add.add_argument("--license", default="Personal use only; contact artist for licensing."); add.add_argument("--publish", action="store_true", help="Make this stem visible through the marketplace API")
+    add.add_argument("--maker", choices=("human", "ai", "hybrid"), help="Who made the stem. Omit this to use a generator name found in the file, or leave it unstated.")
     add.set_defaults(func=command_add)
     derive = sub.add_parser("derive", help="Add a derivative file linked to its source stem")
     derive.add_argument("from_id", type=int); derive.add_argument("path"); derive.add_argument("--name"); derive.add_argument("--price", type=int, required=True)
     derive.add_argument("--owner", default="Artist"); derive.add_argument("--splits"); derive.add_argument("--license", default="Personal use only; contact artist for licensing."); derive.add_argument("--publish", action="store_true")
+    derive.add_argument("--maker", choices=("human", "ai", "hybrid"), help="Who made the derivative. Omit this to use a generator name found in the file, or leave it unstated.")
     derive.set_defaults(func=command_derive)
     ls = sub.add_parser("list", help="List catalog entries"); ls.set_defaults(func=command_list)
     show = sub.add_parser("show", help="Show a stem, splits, hash, and lineage"); show.add_argument("id", type=int); show.set_defaults(func=command_show)
@@ -2288,6 +2541,8 @@ def build_parser() -> argparse.ArgumentParser:
         target.add_argument("--host", default="127.0.0.1"); target.add_argument("--port", type=int, default=8000)
         target.add_argument("--invoice-expiry", type=int, default=3600); target.add_argument("--poll-expiry", type=int, default=3600)
         target.add_argument("--stream-chunk-seconds", type=int, default=10); target.add_argument("--stream-chunk-price", type=int, default=10)
+        target.add_argument("--subscription-sats", type=int, default=0, help="Price of a play pass for this node's published stems. 0 turns the pass off.")
+        target.add_argument("--subscription-days", type=int, default=30, help="How many days a paid pass lasts, from 1 to 365.")
         target.add_argument("--rate-limit", type=int, default=12, help="Maximum invoice requests per client IP per minute")
         target.add_argument("--access-log", action="store_true"); target.set_defaults(func=command_serve)
 
