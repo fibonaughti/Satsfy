@@ -6,7 +6,7 @@ Satsfy is a local-first stem catalog and a small buyer API. You keep the audio f
 
 The repository is public so other people can run it, review it, and send improvements. See [CONTRIBUTING.md](CONTRIBUTING.md). The license is [MIT](LICENSE).
 
-Satsfy does not treat one Lightning invoice as a hold invoice, forward payouts, or inscribe an Ordinal. Royalty credits are an accounting ledger on this machine. Payout destinations are notes until a payout design exists. Provenance and Nostr commands record or publish metadata. They do not verify chain data or zap receipts.
+Satsfy does not treat one Lightning invoice as a hold invoice. With `--pay-collaborators`, a destination that is a compressed secp256k1 pubkey is sent with Core Lightning `keysend`. Any other destination stays a ledger note. `inscribe --commit` runs `ord` and stores only the reveal transaction and inscription id that `ord` prints. `zap-verify` checks a NIP-57 receipt’s description hash with SHA-256 and, when NAK is installed, asks NAK to check the secp256k1 signature.
 
 The app is one Python file from the standard library, plus a static buyer page served by `satsfy serve`.
 
@@ -47,11 +47,11 @@ python3 satsfy.py show 1
 python3 satsfy.py credits
 ```
 
-Shares are specified as `Recipient=percent[@destination]`. Percentages may have up to two decimal places and must add to exactly 100.00%. Destinations are recorded for reference only; Satsfy does not send outgoing payments.
+Shares are specified as `Recipient=percent[@destination]`. Percentages may have up to two decimal places and must add to exactly 100.00%. A destination is sent onward only when it is a compressed secp256k1 pubkey (`02` or `03` plus 64 hex characters) and you pass `--pay-collaborators`. Other text stays a ledger note.
 
 ## Core Lightning
 
-Use a test node first. Satsfy asks Core Lightning to create a **normal, single-payment BOLT11 invoice**. It then checks invoice status with `listinvoices`; when Core Lightning reports `paid`, the app records a receipt and allocates integer millisatoshi credits across the current split plan. Credits are a local accounting ledger, not transfers to collaborators.
+Use a test node first. Satsfy asks Core Lightning to create a **normal, single-payment BOLT11 invoice**. It then checks invoice status with `listinvoices`; when Core Lightning reports `paid`, the app records a receipt and allocates integer millisatoshi credits across the current split plan. Pass `--pay-collaborators` before `sync`, `payouts`, or `node` to keysend each pubkey credit once. The operator-fee row stays in this wallet.
 
 ```sh
 export LIGHTNING_RPC="$HOME/.lightning/signet/lightning-rpc"
@@ -61,7 +61,25 @@ python3 satsfy.py --network signet sync
 python3 satsfy.py credits
 ```
 
-`--network` and `--rpc-file` are global options, so put them before `invoice`, `sync`, or `serve`. Invoice creation uses Core Lightning's supported `invoice` RPC. The app never calls payment-sending RPC methods. See the [Core Lightning JSON-RPC guide](https://docs.corelightning.org/docs/json-rpc), [`invoice`](https://docs.corelightning.org/reference/invoice), and [`listinvoices`](https://docs.corelightning.org/reference/listinvoices).
+`--network` and `--rpc-file` are global options, so put them before `invoice`, `sync`, or `serve`. Invoice creation uses Core Lightning's `invoice` RPC. Relays and refunds use `pay`. Collaborator payouts use `keysend`. See the [Core Lightning JSON-RPC guide](https://docs.corelightning.org/docs/json-rpc).
+
+## First regtest node
+
+Bitcoin Core can run a private regtest chain on this machine. Those coins are not mainnet bitcoin. One working layout is a loopback-only datadir:
+
+```sh
+bitcoind -datadir="$HOME/satsfy-node/bitcoin" -regtest -daemon
+bitcoin-cli -datadir="$HOME/satsfy-node/bitcoin" -regtest getblockchaininfo
+```
+
+Core Lightning does not publish a macOS build. When `lightning-cli` is available, point Satsfy at its regtest socket:
+
+```sh
+python3 satsfy.py --operator-fee 10 --operator-name 'Ada Node' \
+  --rpc-file "$LIGHTNING_RPC" --network regtest node
+```
+
+Keep the RPC socket and `bitcoin.conf` on loopback. Do not commit either file.
 
 ## Run a node
 
@@ -73,9 +91,13 @@ Bitcoin pays miners for blocks. It does not pay every full node. A Satsfy operat
 python3 satsfy.py --operator-fee 10 --operator-name 'Ada Node' --rpc-file "$LIGHTNING_RPC" node
 ```
 
-`--operator-fee` and `--rpc-file` go before `node`. A sale of a 200 sat stem then invoices 210 sats. The 10 sat fee is credited to the operator. Collaborator splits are still ledger entries on the hosting node. They are not sent onward.
+`--operator-fee` and `--rpc-file` go before `node`. A sale of a 200 sat stem then invoices 210 sats. The 10 sat fee is credited to the operator and is not keyed out. Add `--pay-collaborators` to send the remaining shares when their destinations are compressed pubkeys.
 
-To earn a fee on someone else's stem, remember their node and let buyers buy through you. Your node creates one invoice for their price plus your fee. After your invoice is paid, your node pays their invoice through Core Lightning and keeps the fee. Your fee also caps the Lightning routing fee your node will spend. The buyer's payment sits in your wallet until that origin payment completes, so run this only for nodes you choose to relay.
+To earn a fee on someone else's stem, remember their node and let buyers buy through you. Your node creates one invoice for their price plus your fee. After your invoice is paid, your node pays their stored invoice through Core Lightning and keeps the fee. Your fee also caps the Lightning routing fee your node will spend. The buyer's payment sits in your wallet until that origin payment completes, so run this only for nodes you choose to relay. A buyer who knows the origin URL can buy there directly and skip your fee.
+
+Remote peer URLs must be HTTPS. `http://` is accepted only for `localhost`, `127.0.0.1`, and `::1`. Peer JSON requests do not follow redirects and stop at 1 MiB.
+
+If the origin payment fails, the sale stays `held`. The buyer has paid you and the file is not released. A later status check retries the same Lightning payment label, so an interrupted payment is not sent twice. The buyer can submit one BOLT11 invoice for the full amount they paid, and this node pays that refund once. A refund is refused after the origin payment completes. `satsfy relay list` shows the state. `satsfy fees` omits relay fees that were refunded.
 
 ```sh
 python3 satsfy.py --db ./satsfy.sqlite3 peer add https://artist-node.example
@@ -166,7 +188,21 @@ python3 satsfy.py nostr-draft 1 --output ./release-event.json \
   --zap-recipient '<64-hex-pubkey>,wss://relay.example,1'
 ```
 
-An inscription note is an unverified transaction reference. A Nostr draft is unsigned and unpublished. Zap tags are metadata for a NIP-57 aware signing client; Satsfy does not create invoices for those recipients or verify incoming zap receipts. See the [NIP-57 specification](https://github.com/nostr-protocol/nips/blob/master/57.md).
+An inscription note is an unverified transaction reference. To inscribe, install [`ord`](https://ordinals.com/) and run:
+
+```sh
+python3 satsfy.py --network regtest inscribe 1 --fee-rate 1 --commit
+```
+
+`--commit` is required because the command spends bitcoin and cannot be undone. Satsfy stores the reveal transaction id and inscription id only when both are present in what `ord` prints. It does not invent either value and it does not re-check them against a block explorer.
+
+A Nostr draft is unsigned and unpublished. Zap tags are metadata for a NIP-57 aware signing client. Check a kind 9735 receipt with:
+
+```sh
+python3 satsfy.py zap-verify ./receipt.json
+```
+
+The description in the receipt must be a kind 9734 request, and SHA-256 of that exact description must equal tag 23 in the BOLT11 invoice. If NAK is on your `PATH`, the same command runs `nak verify` and reports the signature only when NAK exits 0. Without NAK, the hash result is printed and the signature is left unchecked. See the [NIP-57 specification](https://github.com/nostr-protocol/nips/blob/master/57.md).
 
 To publish directly, install [NAK](https://github.com/fiatjaf/nak), set `NOSTR_SECRET_KEY` in your shell using a NAK-supported key, and explicitly run:
 
@@ -227,9 +263,9 @@ Core Lightning has its own transport encryption. Satsfy does not reimplement tha
 
 ## What is and is not implemented
 
-**Working in this version:** SQLite music catalog, file hashing, royalty-plan validation and per-invoice split snapshots, derivative lineage, optional local preview/playback, Core Lightning invoice creation and status checking, payment-confirmed accounting credits, an operator fee paid to the node's own Lightning wallet, relayed sales that pay the origin invoice and keep the relay fee, gated full-stem downloads, sequential paid preview chunks, local and token-authenticated production request queues, local MusicGen variation generation when AudioCraft is installed, Nostr release drafts and optional NAK signing/publishing with zap split tags, and manually recorded provenance references.
+**Working in this version:** SQLite music catalog, file hashing, royalty-plan validation and per-invoice split snapshots, derivative lineage, optional local preview/playback, Core Lightning invoice creation and status checking, payment-confirmed accounting credits, an operator fee paid to the node's own Lightning wallet, keysend of collaborator credits whose destination is a compressed pubkey when `--pay-collaborators` is set, relayed sales that pay the origin invoice and keep the relay fee, a held/refund path when that onward payment fails, gated full-stem downloads, sequential paid preview chunks, a buyer page that lists peer catalogs and can buy or refund through this node, local and token-authenticated production request queues, local MusicGen variation generation when AudioCraft is installed, Nostr release drafts and optional NAK signing/publishing with zap split tags, NIP-57 description-hash checks with optional NAK signature checks, `ord` inscription when you pass `--commit`, and manually recorded provenance references.
 
-**Still requiring connected services or additional work:** hold-invoice drip streaming (this build uses separate, ordinary invoices per chunk); automatic forwarding to collaborator wallets; LND or LNbits adapters; Nostr zap receipt verification or DMs; Ordinals inscription or independent on-chain verification; Taproot Assets mint/send; ZK proofs; and a TLS/reverse-proxy deployment. Live sessions accept authenticated text requests but do not tie them to zap receipts. These require protocol-specific work and infrastructure, and the original code used placeholders for them.
+**Still requiring connected services or additional work:** hold-invoice drip streaming (this build uses separate, ordinary invoices per chunk); payouts to destinations that are not compressed pubkeys; LND or LNbits adapters; Nostr direct messages; an independent check that an inscription is in a block; Taproot Assets mint/send; ZK proofs; and a TLS/reverse-proxy deployment. Live sessions accept authenticated text requests but do not tie them to zap receipts. The buyer page does not upload audio. Adding a stem stays a terminal command.
 
 The license field is informational and does not create or enforce a legal license. Confirm you have rights to publish each file and write explicit license terms before making a stem public.
 

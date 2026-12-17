@@ -1,8 +1,11 @@
 """Buyer-flow tests. They use tests/fake_lightning.py and do not need a node."""
 from __future__ import annotations
 
+import hashlib
+import http.server
 import json
 import math
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -266,12 +269,15 @@ class NodeFeeTests(unittest.TestCase):
         payload = json.loads(raw.decode()) if "json" in content_type else {}
         return status, payload, raw
 
-    def start(self, db: Path, rpc: Path, fee: int):
-        args = satsfy.build_parser().parse_args([
+    def start(self, db: Path, rpc: Path, fee: int, pay_collaborators: bool = False):
+        argv = [
             "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
             "--network", "regtest", "--operator-fee", str(fee), "--operator-name", "Relay" if fee else "Host",
-            "node", "--port", "0",
-        ])
+        ]
+        if pay_collaborators:
+            argv.append("--pay-collaborators")
+        argv += ["node", "--port", "0"]
+        args = satsfy.build_parser().parse_args(argv)
         httpd = satsfy.make_server(args)
         thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
@@ -310,6 +316,10 @@ class NodeFeeTests(unittest.TestCase):
                 code, fees = run("--db", str(db), "fees")
                 self.assertEqual(code, 0, fees)
                 self.assertIn("Hosting fees: 5 sats", fees)
+                status, fee_body, _raw = self.request(base, "GET", "/api/fees")
+                self.assertEqual(status, 200, fee_body)
+                self.assertEqual(fee_body["hosting_msat"], 5_000)
+                self.assertNotIn("keysend", rpc.read_text(encoding="utf-8"))
             finally:
                 self.stop(httpd, thread)
 
@@ -370,6 +380,296 @@ class NodeFeeTests(unittest.TestCase):
             finally:
                 self.stop(relay_httpd, relay_thread)
                 self.stop(origin_httpd, origin_thread)
+
+    def _relay_pair(self, root: Path, fee: int = 7):
+        audio = root / "kick.wav"
+        write_wav(audio)
+        origin_db, origin_rpc = root / "origin.sqlite3", root / "origin.json"
+        relay_db, relay_rpc = root / "relay.sqlite3", root / "relay.json"
+        code, output = run("--db", str(origin_db), "add", str(audio), "--name", "Velvet Kick", "--price", "200", "--owner", "Fibonaughti", "--splits", "Fibonaughti=70,Producer=30", "--publish")
+        self.assertEqual(code, 0, output)
+        origin = self.start(origin_db, origin_rpc, 0)
+        relay = self.start(relay_db, relay_rpc, fee)
+        for base in (origin[2], relay[2]):
+            ready = False
+            for _ in range(50):
+                try:
+                    self.request(base, "GET", "/api/node")
+                    ready = True
+                    break
+                except (urllib.error.URLError, TimeoutError):
+                    time.sleep(0.05)
+            self.assertTrue(ready, f"{base} did not start")
+        code, output = run("--db", str(relay_db), "peer", "add", origin[2])
+        self.assertEqual(code, 0, output)
+        return audio, origin, relay
+
+    def _mark_relay_paid(self, relay_rpc: Path, payment_hash: str, amount_msat: int) -> None:
+        state = json.loads(relay_rpc.read_text(encoding="utf-8"))
+        invoice = next(row for row in state["invoices"] if row["payment_hash"] == payment_hash)
+        invoice["status"] = "paid"
+        invoice["amount_received_msat"] = amount_msat
+        invoice["paid_at"] = int(time.time())
+        relay_rpc.write_text(json.dumps(state), encoding="utf-8")
+
+    def test_failed_forward_is_held_then_retried(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _audio, origin, relay = self._relay_pair(root)
+            origin_rpc, relay_rpc, relay_base = root / "origin.json", root / "relay.json", relay[2]
+            try:
+                status, invoice, _raw = self.request(relay_base, "POST", "/api/network/peers/1/stems/1/invoice", b"{}")
+                self.assertEqual(status, 201, invoice)
+                self._mark_relay_paid(relay_rpc, invoice["payment_hash"], 207_000)
+                origin_state = json.loads(origin_rpc.read_text(encoding="utf-8"))
+                origin_state["invoices"][0]["fail_pay"] = True
+                origin_rpc.write_text(json.dumps(origin_state), encoding="utf-8")
+                status, held, _raw = self.request(relay_base, "GET", invoice["status_url"])
+                self.assertEqual(status, 200, held)
+                self.assertEqual(held.get("recovery"), "held", held)
+                self.assertEqual(held.get("forward_status"), "failed")
+                self.assertIn("refund_url", held)
+                pays = json.loads(relay_rpc.read_text(encoding="utf-8")).get("pays", [])
+                self.assertEqual([row for row in pays if row["status"] == "complete"], [])
+                origin_state = json.loads(origin_rpc.read_text(encoding="utf-8"))
+                origin_state["invoices"][0]["fail_pay"] = False
+                origin_rpc.write_text(json.dumps(origin_state), encoding="utf-8")
+                status, paid, _raw = self.request(relay_base, "GET", invoice["status_url"])
+                self.assertEqual(paid.get("forward_status"), "paid", paid)
+                self.assertIn("download_url", paid)
+                pays = json.loads(relay_rpc.read_text(encoding="utf-8"))["pays"]
+                self.assertEqual(len([row for row in pays if row["status"] == "complete"]), 1)
+                self.assertEqual(pays[-1]["amount_msat"], 200_000)
+            finally:
+                self.stop(relay[0], relay[1])
+                self.stop(origin[0], origin[1])
+
+    def test_refund_pays_the_buyer_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _audio, origin, relay = self._relay_pair(root)
+            relay_rpc, relay_base = root / "relay.json", relay[2]
+            origin_rpc = root / "origin.json"
+            try:
+                status, invoice, _raw = self.request(relay_base, "POST", "/api/network/peers/1/stems/1/invoice", b"{}")
+                self.assertEqual(status, 201, invoice)
+                self._mark_relay_paid(relay_rpc, invoice["payment_hash"], 207_000)
+                origin_state = json.loads(origin_rpc.read_text(encoding="utf-8"))
+                origin_state["invoices"][0]["fail_pay"] = True
+                origin_rpc.write_text(json.dumps(origin_state), encoding="utf-8")
+                status, held, _raw = self.request(relay_base, "GET", invoice["status_url"])
+                self.assertEqual(held.get("recovery"), "held", held)
+                refund_hash = "cd" * 32
+                refund_bolt = f"lnbcrt2070n1{refund_hash}"
+                state = json.loads(relay_rpc.read_text(encoding="utf-8"))
+                state["invoices"].append({
+                    "label": "buyer-refund", "bolt11": refund_bolt, "payment_hash": refund_hash,
+                    "status": "unpaid", "amount_msat": 207_000, "amount_received_msat": 0, "paid_at": 0,
+                })
+                relay_rpc.write_text(json.dumps(state), encoding="utf-8")
+                status, refunded, _raw = self.request(relay_base, "POST", held["refund_url"], json.dumps({"bolt11": refund_bolt}).encode())
+                self.assertEqual(status, 200, refunded)
+                self.assertEqual(refunded.get("recovery"), "refunded")
+                origin_state = json.loads(origin_rpc.read_text(encoding="utf-8"))
+                self.assertEqual(origin_state["invoices"][0]["status"], "unpaid")
+                status, again, _raw = self.request(relay_base, "POST", held["refund_url"], json.dumps({"bolt11": refund_bolt}).encode())
+                self.assertEqual(status, 503, again)
+                self.assertIn("already refunded", again.get("error", ""))
+                pays = [row for row in json.loads(relay_rpc.read_text(encoding="utf-8"))["pays"] if row["status"] == "complete"]
+                self.assertEqual(len(pays), 1)
+                self.assertEqual(pays[0]["amount_msat"], 207_000)
+                code, fees = run("--db", str(root / "relay.sqlite3"), "fees")
+                self.assertIn("Relay fees:   0 sats", fees)
+            finally:
+                self.stop(relay[0], relay[1])
+                self.stop(origin[0], origin[1])
+
+    def test_interrupted_forward_does_not_pay_twice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _audio, origin, relay = self._relay_pair(root)
+            relay_rpc, relay_base = root / "relay.json", relay[2]
+            origin_rpc = root / "origin.json"
+            try:
+                status, invoice, _raw = self.request(relay_base, "POST", "/api/network/peers/1/stems/1/invoice", b"{}")
+                self.assertEqual(status, 201, invoice)
+                order_id = sqlite3.connect(root / "relay.sqlite3").execute("SELECT id FROM relay_invoices").fetchone()[0]
+                self._mark_relay_paid(relay_rpc, invoice["payment_hash"], 207_000)
+                state = json.loads(relay_rpc.read_text(encoding="utf-8"))
+                state["pays"] = [{"label": f"satsfy_fwd_{order_id}", "bolt11": "already", "status": "complete", "amount_msat": 200_000}]
+                relay_rpc.write_text(json.dumps(state), encoding="utf-8")
+                origin_state = json.loads(origin_rpc.read_text(encoding="utf-8"))
+                origin_state["invoices"][0]["status"] = "paid"
+                origin_state["invoices"][0]["amount_received_msat"] = 200_000
+                origin_state["invoices"][0]["paid_at"] = int(time.time())
+                origin_rpc.write_text(json.dumps(origin_state), encoding="utf-8")
+                status, paid, _raw = self.request(relay_base, "GET", invoice["status_url"])
+                self.assertEqual(paid.get("forward_status"), "paid", paid)
+                pays = json.loads(relay_rpc.read_text(encoding="utf-8"))["pays"]
+                self.assertEqual(len(pays), 1)
+                self.assertEqual(len([row for row in pays if row["status"] == "complete"]), 1)
+            finally:
+                self.stop(relay[0], relay[1])
+                self.stop(origin[0], origin[1])
+
+    def test_pay_collaborators_keysends_a_pubkey_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "kick.wav"
+            write_wav(audio)
+            pubkey = "03" + ("ab" * 32)
+            db, rpc = root / "host.sqlite3", root / "host.json"
+            code, output = run("--db", str(db), "add", str(audio), "--price", "200", "--owner", "Fibonaughti", "--splits", f"Fibonaughti=100@{pubkey}", "--publish")
+            self.assertEqual(code, 0, output)
+            httpd, thread, base = self.start(db, rpc, 0, pay_collaborators=True)
+            try:
+                status, invoice, _raw = self.request(base, "POST", "/api/stems/1/invoice", b"")
+                self.assertEqual(status, 201, invoice)
+                state = json.loads(rpc.read_text(encoding="utf-8"))
+                state["invoices"][0]["status"] = "paid"
+                state["invoices"][0]["amount_received_msat"] = 200_000
+                state["invoices"][0]["paid_at"] = int(time.time())
+                rpc.write_text(json.dumps(state), encoding="utf-8")
+                status, paid, _raw = self.request(base, "GET", invoice["status_url"])
+                self.assertEqual(paid["status"], "paid", paid)
+                pays = [row for row in json.loads(rpc.read_text(encoding="utf-8"))["pays"] if row.get("kind") == "keysend" and row["status"] == "complete"]
+                self.assertEqual(len(pays), 1)
+                self.assertEqual(pays[0]["destination"], pubkey)
+                self.assertEqual(pays[0]["amount_msat"], 200_000)
+                status, _again, _raw = self.request(base, "GET", invoice["status_url"])
+                pays = [row for row in json.loads(rpc.read_text(encoding="utf-8"))["pays"] if row.get("kind") == "keysend" and row["status"] == "complete"]
+                self.assertEqual(len(pays), 1)
+            finally:
+                self.stop(httpd, thread)
+
+
+class PeerHardeningTests(unittest.TestCase):
+    def test_remote_peers_require_https(self) -> None:
+        self.assertEqual(satsfy.peer_base("https://example.com/node/"), "https://example.com/node")
+        self.assertEqual(satsfy.peer_base("http://127.0.0.1:9"), "http://127.0.0.1:9")
+        self.assertEqual(satsfy.peer_base("http://[::1]:9/"), "http://[::1]:9")
+        with self.assertRaises(satsfy.SatsfyError):
+            satsfy.peer_base("http://example.com")
+        with tempfile.TemporaryDirectory() as tmp:
+            code, output = run("--db", str(Path(tmp) / "satsfy.sqlite3"), "peer", "add", "http://example.com")
+        self.assertEqual(code, 2, output)
+        self.assertIn("HTTPS", output)
+
+    def test_peer_json_rejects_redirects_and_large_bodies(self) -> None:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.startswith("/big"):
+                    body = b'{"pad":"' + (b"a" * (satsfy.MAX_PEER_JSON + 8)) + b'"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1/nope")
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with self.assertRaises(satsfy.SatsfyError) as redirected:
+                satsfy.http_json("GET", base + "/")
+            self.assertIn("redirect", str(redirected.exception).lower())
+            with self.assertRaises(satsfy.SatsfyError) as oversized:
+                satsfy.http_json("GET", base + "/big")
+            self.assertIn("1 MiB", str(oversized.exception))
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+            server.server_close()
+
+
+class ReceiptAndInscriptionTests(unittest.TestCase):
+    def test_bech32_and_description_hash_roundtrip(self) -> None:
+        data = [0, 14, 20, 15, 7, 13, 26, 0, 25, 18, 6, 11, 13, 8, 21, 4, 20, 3, 17, 2, 29, 3, 12, 29, 3, 4, 15, 24, 20, 6, 14, 30, 22]
+        encoded = satsfy.bech32_encode("bc", data)
+        self.assertEqual(encoded, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+        hrp, decoded = satsfy.bech32_decode(encoded)
+        self.assertEqual((hrp, decoded), ("bc", data))
+        description = json.dumps({"kind": 9734, "content": "zap", "tags": [], "created_at": 1})
+        digest = hashlib.sha256(description.encode()).digest()
+        bolt11 = satsfy.bolt11_with_description_hash("lnbcrt2000n", digest)
+        self.assertEqual(satsfy.bolt11_amount_msat(bolt11), 200_000)
+        self.assertEqual(satsfy.bolt11_description_hash(bolt11), digest)
+
+    def test_zap_verify_checks_hash_and_reports_nak_honestly(self) -> None:
+        description = json.dumps({"kind": 9734, "content": "thanks", "tags": [], "created_at": 5})
+        digest = hashlib.sha256(description.encode()).digest()
+        bolt11 = satsfy.bolt11_with_description_hash("lnbcrt2000n", digest)
+        event = {
+            "kind": 9735,
+            "tags": [["bolt11", bolt11], ["description", description], ["p", "ab" * 32]],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "event.json"
+            path.write_text(json.dumps(event), encoding="utf-8")
+            db = root / "satsfy.sqlite3"
+            code, output = run("--db", str(db), "zap-verify", str(path), "--nak", str(root / "missing-nak"))
+            self.assertEqual(code, 0, output)
+            self.assertIn("Description hash matches", output)
+            self.assertIn("Signature was not checked", output)
+            nak = root / "nak"
+            nak.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nraise SystemExit(0)\n", encoding="utf-8")
+            nak.chmod(0o755)
+            code, output = run("--db", str(db), "zap-verify", str(path), "--nak", str(nak))
+            self.assertEqual(code, 0, output)
+            self.assertIn("Signature checked with NAK.", output)
+            nak.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint('bad signature', file=sys.stderr)\nraise SystemExit(1)\n", encoding="utf-8")
+            code, output = run("--db", str(db), "zap-verify", str(path), "--nak", str(nak))
+            self.assertEqual(code, 2, output)
+            self.assertIn("did not accept", output)
+            event["tags"][1][1] = json.dumps({"kind": 9734, "content": "other"})
+            path.write_text(json.dumps(event), encoding="utf-8")
+            code, output = run("--db", str(db), "zap-verify", str(path), "--nak", str(root / "missing-nak"))
+            self.assertEqual(code, 2, output)
+            self.assertIn("does not match", output)
+
+    def test_inscribe_records_only_what_ord_prints(self) -> None:
+        reveal = "ab" * 32
+        inscription = ("cd" * 32) + "i0"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "kick.wav"
+            write_wav(audio)
+            db = root / "satsfy.sqlite3"
+            code, output = run("--db", str(db), "add", str(audio), "--price", "200", "--publish")
+            self.assertEqual(code, 0, output)
+            script = root / "ord"
+            script.write_text(
+                "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'reveal': '%s', 'inscriptions': [{'id': '%s'}]}))\n" % (reveal, inscription),
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            code, output = run("--db", str(db), "--network", "regtest", "inscribe", "1", "--ord-cli", str(script))
+            self.assertEqual(code, 2, output)
+            self.assertIn("cannot be undone", output)
+            self.assertIsNone(sqlite3.connect(db).execute("SELECT txid FROM provenance").fetchone())
+            code, output = run("--db", str(db), "--network", "regtest", "inscribe", "1", "--commit", "--ord-cli", str(script))
+            self.assertEqual(code, 0, output)
+            self.assertIn(reveal, output)
+            self.assertIn(inscription, output)
+            row = sqlite3.connect(db).execute("SELECT txid, inscription_id FROM provenance").fetchone()
+            self.assertEqual(row, (reveal, inscription))
+            blank = root / "blank-ord"
+            blank.write_text("#!/usr/bin/env python3\nprint('commit aa' + 'aa'*31)\nprint('reveal bb' + 'bb'*31)\n", encoding="utf-8")
+            blank.chmod(0o755)
+            code, output = run("--db", str(db), "--network", "regtest", "inscribe", "1", "--commit", "--ord-cli", str(blank))
+            self.assertEqual(code, 2, output)
+            self.assertIn("Nothing was recorded", output)
+            row = sqlite3.connect(db).execute("SELECT txid, inscription_id FROM provenance").fetchone()
+            self.assertEqual(row, (reveal, inscription))
 
 
 if __name__ == "__main__":

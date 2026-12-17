@@ -22,12 +22,54 @@
     $("#catalog-count").textContent=`${list.length} SOUND${list.length===1?'':'S'}`;
     const grid=$("#track-grid");
     if(!list.length){grid.innerHTML='<div class="empty-state">No sounds match that search. Try another title or category.</div>';return}
-    grid.innerHTML=list.map(t=>{const category=categoryFor(t),tone=toneFor(t),artist=(t.owner||'Independent artist');const demo=String(t.id).startsWith('demo-');return `<article class="track-card"><div class="cover-art" data-tone="${escapeHtml(tone)}"><span class="cover-tag">${escapeHtml(category.toUpperCase())} · STEM</span><span class="cover-symbol">${escapeHtml(t.symbol||category.slice(0,2).toUpperCase())}</span><div class="cover-actions"><button class="round-action" data-action="preview" data-id="${escapeHtml(t.id)}" aria-label="Preview ${escapeHtml(t.name)}" title="Preview">▶</button></div></div><div class="track-meta"><h3 class="track-title">${escapeHtml(t.name)}</h3><div class="artist-row"><span class="artist-avatar">${escapeHtml(artist.slice(0,1).toUpperCase())}</span>${escapeHtml(artist)}</div><div class="track-footer"><span class="license-tag">${escapeHtml(t.license||'LICENSE DETAILS WITH ARTIST')}</span><span class="price">${Number(t.total_sats ?? t.price_sats).toLocaleString()} sats</span></div><div class="track-actions"><button class="preview-btn" data-action="preview" data-id="${escapeHtml(t.id)}">PAY PER CHUNK</button><button class="buy-btn" data-action="buy" data-id="${escapeHtml(t.id)}" ${demo?'disabled title="Connect the local API to enable payments"':''}>GET STEM ↗</button></div></div></article>`}).join('');
+    grid.innerHTML=list.map(t=>{const category=categoryFor(t),tone=toneFor(t),artist=(t.owner||'Independent artist');const demo=String(t.id).startsWith('demo-');const remote=t.peerId!=null;return `<article class="track-card"><div class="cover-art" data-tone="${escapeHtml(tone)}"><span class="cover-tag">${escapeHtml(category.toUpperCase())} · ${remote?'RELAY':'STEM'}</span><span class="cover-symbol">${escapeHtml(t.symbol||category.slice(0,2).toUpperCase())}</span><div class="cover-actions"><button class="round-action" data-action="preview" data-id="${escapeHtml(t.id)}" aria-label="Preview ${escapeHtml(t.name)}" title="Preview" ${remote?'disabled':''}>▶</button></div></div><div class="track-meta"><h3 class="track-title">${escapeHtml(t.name)}</h3><div class="artist-row"><span class="artist-avatar">${escapeHtml(artist.slice(0,1).toUpperCase())}</span>${escapeHtml(artist)}</div><div class="track-footer"><span class="license-tag">${escapeHtml(t.license||'LICENSE DETAILS WITH ARTIST')}</span><span class="price">${Number(t.total_sats ?? t.price_sats).toLocaleString()} sats</span></div><div class="track-actions"><button class="preview-btn" data-action="preview" data-id="${escapeHtml(t.id)}" ${remote?'disabled title="Preview runs on the origin node"':''}>PAY PER CHUNK</button><button class="buy-btn" data-action="buy" data-id="${escapeHtml(t.id)}" ${demo?'disabled title="Connect the local API to enable payments"':''}>GET STEM ↗</button></div></div></article>`}).join('');
   }
-  function setMode(live){state.api=live;const pill=$("#mode-pill");pill.classList.toggle('demo',!live);pill.querySelector('span').textContent=live?'API CONNECTED':'DEMO MODE';$("#connection-banner").hidden=live;$("#lightning-state").textContent=live?'API READY · NODE REQUIRED FOR PAYMENTS':'NODE NOT CONNECTED';}
+  function setMode(live){state.api=live;const pill=$("#mode-pill");pill.classList.toggle('demo',!live);pill.querySelector('span').textContent=live?'API CONNECTED':'DEMO MODE';$("#connection-banner").hidden=live;const lightning=$("#lightning-state");if(lightning&&!lightning.dataset.live)lightning.textContent=live?'API READY · NODE REQUIRED FOR PAYMENTS':'NODE NOT CONNECTED';}
+  function fillArtist(network){
+    const node=network.node||{};
+    const lightning=$("#lightning-state");
+    if(lightning){lightning.dataset.live="1";lightning.textContent=`${node.name||"Node"} · ${Number(node.fee_sats||0)} sats per sale`;}
+    const peers=$("#peer-list");
+    if(peers){
+      const rows=network.peers||[];
+      peers.innerHTML=rows.length?rows.map(peer=>`<li>${escapeHtml(peer.base_url)} · ${escapeHtml(peer.error||peer.name||"peer")}</li>`).join(""):"<li>No peers yet. Add one from the terminal.</li>";
+    }
+    fetch("/api/fees",{headers:{"Accept":"application/json"},cache:"no-store"}).then(async response=>{
+      if(!response.ok)return;
+      const fees=await response.json();
+      const total=$("#fee-total");
+      if(total)total.textContent=`${Math.floor(Number(fees.total_msat||0)/1000)} sats kept by this node`;
+    }).catch(()=>{});
+  }
+  function tracksFromNetwork(data){
+    const local=(Array.isArray(data.stems)?data.stems:[]).map(track=>({...track,owner:track.owner||"Independent artist"}));
+    const remote=[];
+    for(const peer of data.peers||[]){
+      for(const stem of peer.stems||[]){
+        remote.push({...stem,id:`peer-${peer.id}-${stem.id}`,peerId:peer.id,originId:stem.id,owner:stem.owner||peer.name||"Peer",license:stem.license||"RELAYED STEM"});
+      }
+    }
+    return local.concat(remote);
+  }
   async function loadCatalog(){
-    try{const response=await fetch('/api/stems',{headers:{'Accept':'application/json'},cache:'no-store'});if(!response.ok)throw new Error('API unavailable');const data=await response.json();if(!Array.isArray(data.stems))throw new Error('Invalid catalog response');state.tracks=data.stems.map(t=>({...t,owner:t.owner||'Independent artist'}));setMode(true)}
-    catch(_){state.tracks=demoTracks;setMode(false)}
+    try{
+      const response=await fetch("/api/network",{headers:{"Accept":"application/json"},cache:"no-store"});
+      if(!response.ok)throw new Error("API unavailable");
+      const data=await response.json();
+      if(!Array.isArray(data.stems))throw new Error("Invalid catalog response");
+      state.tracks=tracksFromNetwork(data);
+      setMode(true);
+      fillArtist(data);
+    }catch(_){
+      try{
+        const response=await fetch("/api/stems",{headers:{"Accept":"application/json"},cache:"no-store"});
+        if(!response.ok)throw new Error("API unavailable");
+        const data=await response.json();
+        if(!Array.isArray(data.stems))throw new Error("Invalid catalog response");
+        state.tracks=data.stems.map(track=>({...track,owner:track.owner||"Independent artist"}));
+        setMode(true);
+      }catch(__){state.tracks=demoTracks;setMode(false)}
+    }
     renderTracks();
   }
   function trackById(id){return state.tracks.find(t=>String(t.id)===String(id))}
@@ -37,7 +79,8 @@
     $("#purchase-detail").textContent=`${track.owner||'Independent artist'} · ${track.total_sats ?? track.price_sats} sats · ${track.license||'Review license details with the artist.'}`;
     $("#purchase-body").innerHTML='<div class="invoice-status">Creating a Lightning invoice…</div>';
     dialog.showModal();
-    fetch(`/api/stems/${encodeURIComponent(track.id)}/invoice`,{method:'POST',headers:{'Accept':'application/json'}})
+    const invoiceUrl=track.peerId!=null?`/api/network/peers/${encodeURIComponent(track.peerId)}/stems/${encodeURIComponent(track.originId)}/invoice`:`/api/stems/${encodeURIComponent(track.id)}/invoice`;
+    fetch(invoiceUrl,{method:'POST',headers:{'Accept':'application/json'}})
       .then(async r=>{const data=await r.json();if(!r.ok)throw new Error(data.error||'Could not create invoice');return data})
       .then(data=>showInvoice(data))
       .catch(e=>showPurchaseError(e.message));
@@ -45,7 +88,8 @@
   function showInvoice(data){
     const body=$("#purchase-body");body.innerHTML=`<div class="invoice-box"><span class="invoice-label">BOLT11 LIGHTNING INVOICE</span><code class="invoice-text">${escapeHtml(data.bolt11)}</code><div class="invoice-actions"><button id="copy-invoice">COPY INVOICE</button><button id="check-payment">CHECK PAYMENT</button></div><div id="invoice-status" class="invoice-status">Waiting for payment…</div></div><div id="download-area"></div><p class="modal-note">The file download unlocks after Core Lightning reports this invoice as paid.</p>`;
     $("#copy-invoice").addEventListener('click',async()=>{try{await navigator.clipboard.writeText(data.bolt11);toast('Invoice copied')}catch{toast('Select and copy the invoice text')}});
-    const check=async()=>{try{const url=new URL(data.status_url,location.href);const r=await fetch(url,{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Could not check invoice');const status=$("#invoice-status");status.textContent=d.status==='paid'?'Payment confirmed. Your download is ready.':`Invoice status: ${d.status}`;status.classList.toggle('paid',d.status==='paid');if(d.status==='paid'){clearInterval(timer);const link=new URL(d.download_url,location.href).href;$("#download-area").innerHTML=`<a class="download-link" href="${escapeHtml(link)}">DOWNLOAD YOUR STEM ↓</a>`}}catch(e){$("#invoice-status").textContent=e.message}};
+    let refundWired=false;
+    const check=async()=>{try{const url=new URL(data.status_url,location.href);const r=await fetch(url,{cache:'no-store'});const d=await r.json();if(!r.ok)throw new Error(d.error||'Could not check invoice');const status=$("#invoice-status");if(d.recovery==='refunded'){clearInterval(timer);status.textContent='Refund sent to the invoice you provided.';status.classList.add('paid');return}if(d.recovery==='held'){status.textContent=d.error||'Payment is held. The origin node was not paid.';status.classList.add('error');if(!refundWired){refundWired=true;$("#download-area").innerHTML='<label class="field-label" for="refund-bolt11">REFUND INVOICE</label><textarea id="refund-bolt11" class="field textarea" placeholder="Paste a BOLT11 invoice for the full amount you paid"></textarea><button id="send-refund" class="button primary" type="button">REQUEST REFUND</button>';$("#send-refund").addEventListener('click',async()=>{const bolt11=$("#refund-bolt11").value.trim();if(!bolt11||!d.refund_url){status.textContent='Paste the refund invoice first.';return}try{const refundUrl=new URL(d.refund_url,location.href);const response=await fetch(refundUrl,{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({bolt11})});const body=await response.json();if(!response.ok)throw new Error(body.error||'Refund failed');if(body.recovery==='refunded'){clearInterval(timer);status.textContent='Refund sent.';status.classList.add('paid')}}catch(error){status.textContent=error.message}})}return}status.classList.remove('error');status.textContent=d.status==='paid'?'Payment confirmed. Your download is ready.':`Invoice status: ${d.status}`;status.classList.toggle('paid',d.status==='paid');if(d.status==='paid'&&d.download_url){clearInterval(timer);const link=new URL(d.download_url,location.href).href;$("#download-area").innerHTML=`<a class="download-link" href="${escapeHtml(link)}">DOWNLOAD YOUR STEM ↓</a>`}}catch(e){$("#invoice-status").textContent=e.message}};
     $("#check-payment").addEventListener('click',check);const timer=setInterval(check,3500);dialog.addEventListener('close',()=>clearInterval(timer),{once:true});
   }
   function openStream(track){
@@ -77,7 +121,7 @@
     $$('.nav-link,[data-page]').forEach(button=>button.addEventListener('click',()=>setPage(button.dataset.page)));
     $("#filters").addEventListener('click',e=>{const btn=e.target.closest('[data-filter]');if(!btn)return;state.filter=btn.dataset.filter;$$('.filter').forEach(x=>x.classList.toggle('active',x===btn));renderTracks()});
     $("#search-input").addEventListener('input',e=>{state.query=e.target.value;renderTracks()});
-    $("#track-grid").addEventListener('click',e=>{const button=e.target.closest('[data-action]');if(!button)return;const track=trackById(button.dataset.id);if(!track)return;if(button.dataset.action==='buy')openPurchase(track);else if(state.api)openStream(track);else toast('Connect the Satsfy API to test paid previews')});
+    $("#track-grid").addEventListener('click',e=>{const button=e.target.closest('[data-action]');if(!button)return;const track=trackById(button.dataset.id);if(!track)return;if(button.dataset.action==='buy')openPurchase(track);else if(track.peerId!=null)toast('Preview runs on the origin node');else if(state.api)openStream(track);else toast('Connect the Satsfy API to test paid previews')});
     $("#retry-connect").addEventListener('click',loadCatalog);$("#send-request").addEventListener('click',sendSessionRequest);
     window.addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();$("#search-input").focus()}if(e.key==='Escape'){clearInterval(streamPoll)}});
     dialog.addEventListener('close',()=>clearInterval(streamPoll));streamDialog.addEventListener('close',()=>{clearInterval(streamPoll);state.stream=null});

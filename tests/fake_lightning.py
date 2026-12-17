@@ -106,28 +106,60 @@ def main() -> int:
         bolt11 = values.get("bolt11", "")
         label = values.get("label", "")
         pays = state.setdefault("pays", [])
-        previous = next((row for row in pays if row["label"] == label), None)
-        if previous and previous["status"] == "complete":
+        previous = next((row for row in pays if row.get("label") == label and row.get("status") == "complete"), None)
+        if previous:
             json.dump({"status": "complete", "amount_msat": previous["amount_msat"]}, sys.stdout)
             return 0
-        paid = settle(state, bolt11)
-        paid_path = path
-        if paid is None:
-            for candidate in path.parent.glob("*.json"):
-                if candidate.resolve() == path.resolve():
-                    continue
-                other = load(candidate)
-                paid = settle(other, bolt11)
-                if paid is not None:
-                    save(candidate, other)
-                    paid_path = candidate
+        found = None
+        found_state = None
+        found_path = None
+        candidates = [path]
+        candidates.extend(item for item in path.parent.glob("*.json") if item.resolve() != path.resolve())
+        for candidate in candidates:
+            holder = state if candidate.resolve() == path.resolve() else load(candidate)
+            for invoice in holder.get("invoices", []):
+                if invoice.get("bolt11") == bolt11:
+                    found = invoice
+                    found_state = holder
+                    found_path = candidate
                     break
-        if paid is None:
+            if found is not None:
+                break
+        if found is None:
             print("unknown bolt11 invoice", file=sys.stderr)
             return 1
-        pays.append({"label": label, "bolt11": bolt11, "status": "complete", "amount_msat": paid["amount_msat"], "settled_in": str(paid_path)})
+        if found.get("fail_pay"):
+            pays.append({"label": label, "bolt11": bolt11, "status": "failed", "amount_msat": found.get("amount_msat", 0)})
+            save(path, state)
+            print("payment failed", file=sys.stderr)
+            return 1
+        if found.get("status") != "paid":
+            found["status"] = "paid"
+            found["amount_received_msat"] = found["amount_msat"]
+            found["paid_at"] = int(time.time())
+        if found_path is not None and found_path.resolve() != path.resolve() and found_state is not None:
+            save(found_path, found_state)
+        pays.append({"label": label, "bolt11": bolt11, "status": "complete", "amount_msat": found["amount_msat"], "settled_in": str(found_path)})
         save(path, state)
-        json.dump({"status": "complete", "amount_msat": paid["amount_msat"]}, sys.stdout)
+        json.dump({"status": "complete", "amount_msat": found["amount_msat"]}, sys.stdout)
+        return 0
+    if method == "keysend":
+        destination = values["destination"]
+        amount = parse_amount(values["amount_msat"])
+        label = values["label"]
+        pays = state.setdefault("pays", [])
+        previous = next((row for row in pays if row.get("label") == label and row.get("status") == "complete"), None)
+        if previous:
+            json.dump({"status": "complete", "amount_msat": previous["amount_msat"]}, sys.stdout)
+            return 0
+        if state.get("fail_keysend"):
+            pays.append({"label": label, "destination": destination, "status": "failed", "amount_msat": amount, "kind": "keysend"})
+            save(path, state)
+            print("keysend failed", file=sys.stderr)
+            return 1
+        pays.append({"label": label, "destination": destination, "status": "complete", "amount_msat": amount, "kind": "keysend"})
+        save(path, state)
+        json.dump({"status": "complete", "amount_msat": amount}, sys.stdout)
         return 0
     print(f"unsupported lightning method: {method}", file=sys.stderr)
     return 1

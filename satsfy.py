@@ -3,8 +3,9 @@
 
 Catalog audio, record royalty splits, ask Core Lightning for a normal BOLT11
 invoice, and release a short-lived download after the node reports it paid.
-Royalty credits stay in a local ledger. Satsfy does not send payouts, custody
-keys, or inscribe Ordinals. See README.md before connecting a real node.
+A node can keep an operator fee, relay a peer sale, keysend a collaborator
+pubkey when asked, check a NIP-57 zap receipt, and record an ord inscription.
+See README.md before connecting a real node.
 """
 from __future__ import annotations
 
@@ -131,7 +132,18 @@ def connect(db_path: Path) -> sqlite3.Connection:
       CREATE TABLE IF NOT EXISTS provenance (
         stem_id INTEGER PRIMARY KEY REFERENCES stems(id) ON DELETE CASCADE,
         txid TEXT NOT NULL UNIQUE,
+        inscription_id TEXT NOT NULL DEFAULT '',
         noted_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS payouts (
+        id INTEGER PRIMARY KEY,
+        credit_id INTEGER NOT NULL UNIQUE REFERENCES royalty_credits(id) ON DELETE RESTRICT,
+        destination TEXT NOT NULL,
+        amount_msat INTEGER NOT NULL CHECK(amount_msat > 0),
+        label TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK(status IN ('pending','paid','failed')),
+        detail TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS downloads (
         token_hash TEXT PRIMARY KEY,
@@ -178,6 +190,9 @@ def connect(db_path: Path) -> sqlite3.Connection:
         status TEXT NOT NULL CHECK(status IN ('unpaid','paid','expired')),
         forward_status TEXT NOT NULL CHECK(forward_status IN ('pending','paid','failed')),
         forward_detail TEXT NOT NULL DEFAULT '',
+        recovery_status TEXT NOT NULL DEFAULT 'none' CHECK(recovery_status IN ('none','held','refunded')),
+        refund_bolt11 TEXT NOT NULL DEFAULT '',
+        refund_detail TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         paid_at TEXT
       );
@@ -213,6 +228,16 @@ def connect(db_path: Path) -> sqlite3.Connection:
     session_columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
     if "access_hash" not in session_columns:
         db.execute("ALTER TABLE sessions ADD COLUMN access_hash TEXT")
+    provenance_columns = {row[1] for row in db.execute("PRAGMA table_info(provenance)")}
+    if "inscription_id" not in provenance_columns:
+        db.execute("ALTER TABLE provenance ADD COLUMN inscription_id TEXT NOT NULL DEFAULT ''")
+    relay_columns = {row[1] for row in db.execute("PRAGMA table_info(relay_invoices)")}
+    if "recovery_status" not in relay_columns:
+        db.execute("ALTER TABLE relay_invoices ADD COLUMN recovery_status TEXT NOT NULL DEFAULT 'none'")
+    if "refund_bolt11" not in relay_columns:
+        db.execute("ALTER TABLE relay_invoices ADD COLUMN refund_bolt11 TEXT NOT NULL DEFAULT ''")
+    if "refund_detail" not in relay_columns:
+        db.execute("ALTER TABLE relay_invoices ADD COLUMN refund_detail TEXT NOT NULL DEFAULT ''")
     return db
 
 
@@ -390,6 +415,8 @@ def cln_call(cli: str, rpc_file: str, method: str, params: list[str], network: s
 
 BOLT11_AMOUNT = re.compile(r"^ln[a-z]+(\d+)([munp])?1", re.IGNORECASE)
 MAX_RELAY_BYTES = 64 * 1024 * 1024
+MAX_PEER_JSON = 1_048_576
+BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 
 def bolt11_amount_msat(bolt11: str) -> int:
@@ -412,6 +439,107 @@ def bolt11_amount_msat(bolt11: str) -> int:
     if amount <= 0:
         raise SatsfyError("Refusing to pay a zero-amount invoice.")
     return amount
+
+
+def bech32_polymod(values: list[int]) -> int:
+    generator = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    checksum = 1
+    for value in values:
+        top = checksum >> 25
+        checksum = ((checksum & 0x1FFFFFF) << 5) ^ value
+        for index in range(5):
+            if (top >> index) & 1:
+                checksum ^= generator[index]
+    return checksum
+
+
+def bech32_hrp_expand(hrp: str) -> list[int]:
+    return [ord(char) >> 5 for char in hrp] + [0] + [ord(char) & 31 for char in hrp]
+
+
+def bech32_encode(hrp: str, data: list[int]) -> str:
+    polymod = bech32_polymod(bech32_hrp_expand(hrp) + data + [0, 0, 0, 0, 0, 0]) ^ 1
+    checksum = [(polymod >> 5 * (5 - index)) & 31 for index in range(6)]
+    return hrp + "1" + "".join(BECH32_CHARSET[item] for item in data + checksum)
+
+
+def bech32_decode(text: str) -> tuple[str, list[int]]:
+    if text.lower() != text and text.upper() != text:
+        raise SatsfyError("BOLT11 must use one letter case.")
+    invoice = text.strip().lower()
+    separator = invoice.rfind("1")
+    if separator < 1 or separator + 7 > len(invoice):
+        raise SatsfyError("BOLT11 is missing its data part.")
+    hrp, data_part = invoice[:separator], invoice[separator + 1:]
+    try:
+        values = [BECH32_CHARSET.index(char) for char in data_part]
+    except ValueError as exc:
+        raise SatsfyError("BOLT11 contains a character outside bech32.") from exc
+    if bech32_polymod(bech32_hrp_expand(hrp) + values) != 1:
+        raise SatsfyError("BOLT11 checksum failed.")
+    return hrp, values[:-6]
+
+
+def convert_bits(data: list[int], from_bits: int, to_bits: int, pad: bool) -> list[int] | None:
+    acc = 0
+    bits = 0
+    result: list[int] = []
+    max_value = (1 << to_bits) - 1
+    max_acc = (1 << (from_bits + to_bits - 1)) - 1
+    for value in data:
+        if value < 0 or value >> from_bits:
+            return None
+        acc = ((acc << from_bits) | value) & max_acc
+        bits += from_bits
+        while bits >= to_bits:
+            bits -= to_bits
+            result.append((acc >> bits) & max_value)
+    if pad:
+        if bits:
+            result.append((acc << (to_bits - bits)) & max_value)
+    elif bits >= from_bits or ((acc << (to_bits - bits)) & max_value):
+        return None
+    return result
+
+
+def bolt11_description_hash(bolt11: str) -> bytes | None:
+    """Return BOLT11 tag 23, the 32-byte description hash, when the invoice carries one."""
+    _hrp, data = bech32_decode(bolt11)
+    if len(data) < 7 + 104:
+        raise SatsfyError("BOLT11 data is too short.")
+    index = 7
+    found: bytes | None = None
+    signature_at = len(data) - 104
+    while index < signature_at:
+        if index + 3 > signature_at:
+            raise SatsfyError("BOLT11 tag is truncated.")
+        tag = data[index]
+        length = (data[index + 1] << 5) | data[index + 2]
+        index += 3
+        if index + length > signature_at:
+            raise SatsfyError("BOLT11 tag overruns the invoice.")
+        field = data[index:index + length]
+        index += length
+        if tag != 23:
+            continue
+        raw = convert_bits(field, 5, 8, False)
+        if raw is None or len(raw) != 32:
+            raise SatsfyError("BOLT11 description hash is not 32 bytes.")
+        found = bytes(raw)
+    if index != signature_at:
+        raise SatsfyError("BOLT11 tags do not end at the signature.")
+    return found
+
+
+def bolt11_with_description_hash(hrp: str, digest: bytes) -> str:
+    """Build a bech32 BOLT11 whose human-readable amount is in `hrp` and whose tag 23 is `digest`."""
+    if len(digest) != 32:
+        raise SatsfyError("Description hash must be 32 bytes.")
+    groups = convert_bits(list(digest), 8, 5, True)
+    if groups is None or len(groups) != 52:
+        raise SatsfyError("Could not encode the description hash.")
+    data = [0] * 7 + [23, 1, 20] + groups + [0] * 104
+    return bech32_encode(hrp.lower(), data)
 
 
 def operator_fee_sats(args: argparse.Namespace) -> int:
@@ -478,7 +606,10 @@ def command_invoice(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     print(f"Payment hash: {created['payment_hash']}")
     print(f"BOLT11: {created['bolt11']}")
     print("The node fee is included in this invoice and arrives in this Lightning wallet.")
-    print("Collaborator shares stay in the local ledger until a separate payout exists.")
+    if getattr(args, "pay_collaborators", False):
+        print("When this invoice is paid, compressed pubkey destinations are sent with keysend. Other destinations stay ledger notes.")
+    else:
+        print("Collaborator shares stay in the local ledger. Pass --pay-collaborators to keysend compressed pubkeys.")
 
 
 def split_msats(total: int, shares: list[sqlite3.Row]) -> list[int]:
@@ -516,7 +647,8 @@ def command_sync(args: argparse.Namespace, db: sqlite3.Connection) -> None:
         if status == "paid":
             paid, received = record_paid_invoice(db, local, remote)
             print(f"Invoice {local['label']}: paid {format_amount(received)}; royalty credits recorded.")
-            print("  Credits are ledger entries only; no onward payments were sent.")
+            for line in settle_collaborators(db, args):
+                print(f"  {line}")
             changed += int(paid)
         else:
             with db:
@@ -585,6 +717,72 @@ def record_paid_invoice(db: sqlite3.Connection, local: sqlite3.Row, remote: dict
                 db.execute("INSERT INTO royalty_credits(invoice_id,recipient,destination,amount_msat,created_at) VALUES(?,?,?,?,?)",
                            (local['id'], name, "this lightning node", fee_msat, paid_at))
     return bool(updated), received
+
+
+PUBKEY_RE = re.compile(r"^0[23][0-9a-fA-F]{64}$")
+
+
+def settle_collaborators(db: sqlite3.Connection, args: argparse.Namespace) -> list[str]:
+    """Keysend pubkey credits when the operator asked for payouts. Other destinations stay notes."""
+    if not getattr(args, "pay_collaborators", False):
+        return ["Credits are ledger entries only; no onward payments were sent."]
+    credits = db.execute("SELECT * FROM royalty_credits ORDER BY id").fetchall()
+    if not credits:
+        return ["No collaborator credits to pay."]
+    return [pay_one_credit(db, args, credit) for credit in credits]
+
+
+def pay_one_credit(db: sqlite3.Connection, args: argparse.Namespace, credit: sqlite3.Row) -> str:
+    destination = str(credit["destination"] or "")
+    amount = int(credit["amount_msat"])
+    who = str(credit["recipient"])
+    if destination == "this lightning node" or amount <= 0:
+        return f"{who}: {format_amount(amount)} stays in this Lightning wallet."
+    if not PUBKEY_RE.fullmatch(destination):
+        return f"{who}: {format_amount(amount)} stays a ledger note. Destination is not a compressed secp256k1 pubkey."
+    destination = destination.lower()
+    existing = db.execute("SELECT status FROM payouts WHERE credit_id=?", (credit["id"],)).fetchone()
+    if existing and existing["status"] == "paid":
+        return f"{who}: {format_amount(amount)} keysend already sent to {destination}."
+    label = f"satsfy_payout_{credit['id']}"
+    if not existing:
+        try:
+            with db:
+                db.execute(
+                    "INSERT INTO payouts(credit_id,destination,amount_msat,label,status,detail,created_at) VALUES(?,?,?,?,'pending','',?)",
+                    (credit["id"], destination, amount, label, now()),
+                )
+        except sqlite3.IntegrityError:
+            existing = db.execute("SELECT status FROM payouts WHERE credit_id=?", (credit["id"],)).fetchone()
+            if existing and existing["status"] == "paid":
+                return f"{who}: {format_amount(amount)} keysend already sent to {destination}."
+    try:
+        result = cln_call(
+            args.lightning_cli, args.rpc_file, "keysend",
+            [f"destination={destination}", f"amount_msat={amount}msat", f"label={label}"],
+            args.network, timeout=40,
+        )
+    except SatsfyError as exc:
+        with db:
+            db.execute("UPDATE payouts SET status='failed', detail=? WHERE credit_id=? AND status!='paid'", (str(exc)[:300], credit["id"]))
+        return f"{who}: keysend failed. {exc}"
+    if result.get("status") != "complete":
+        with db:
+            db.execute("UPDATE payouts SET status='failed', detail=? WHERE credit_id=? AND status!='paid'", ("Keysend did not complete.", credit["id"]))
+        return f"{who}: keysend did not complete."
+    reported = result.get("amount_msat")
+    if reported is not None:
+        sent = parse_msat(reported)
+        if sent != amount:
+            with db:
+                db.execute(
+                    "UPDATE payouts SET status='failed', detail=? WHERE credit_id=? AND status!='paid'",
+                    (f"Node reported {sent} msat for a {amount} msat credit.", credit["id"]),
+                )
+            return f"{who}: keysend amount did not match the {format_amount(amount)} credit. It was not marked paid."
+    with db:
+        db.execute("UPDATE payouts SET status='paid', detail='' WHERE credit_id=?", (credit["id"],))
+    return f"{who}: keysend {format_amount(amount)} to {destination}."
 
 
 def snapshot_invoice_splits(db: sqlite3.Connection, invoice_id: int, stem_id: int) -> None:
@@ -664,8 +862,11 @@ def authorize_stream(db: sqlite3.Connection, authorization: str) -> tuple[sqlite
 
 def peer_base(url: str) -> str:
     parsed = urlparse(url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
-        raise SatsfyError("Peer URL must be an http or https address without a password.")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host or parsed.username or parsed.password:
+        raise SatsfyError("Peer URL must be an https address without a password. HTTP is allowed only for localhost.")
+    if parsed.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
+        raise SatsfyError("Remote peer URLs must use HTTPS. HTTP is allowed only for localhost.")
     if parsed.query or parsed.fragment:
         raise SatsfyError("Peer URL must not include a query or fragment.")
     path = parsed.path.rstrip("/")
@@ -688,13 +889,27 @@ def http_json(method: str, url: str, body: bytes | None = None, timeout: int = 1
     request = urllib.request.Request(url, data=body, method=method, headers={"Accept": "application/json"})
     if body is not None:
         request.add_header("Content-Type", "application/json")
+    opener = urllib.request.build_opener(RefuseRedirect)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode())
+        response = opener.open(request, timeout=timeout)
+    except SatsfyError:
+        raise
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:300]
+        detail = exc.read(1024).decode(errors="replace")[:300]
         raise SatsfyError(f"Peer returned HTTP {exc.code}: {detail}") from exc
-    except (OSError, json.JSONDecodeError, TimeoutError) as exc:
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, SatsfyError):
+            raise exc.reason from exc
+        raise SatsfyError(f"Peer request failed: {exc}") from exc
+    except (OSError, TimeoutError) as exc:
+        raise SatsfyError(f"Peer request failed: {exc}") from exc
+    with response:
+        raw = response.read(MAX_PEER_JSON + 1)
+    if len(raw) > MAX_PEER_JSON:
+        raise SatsfyError("Peer response is larger than 1 MiB.")
+    try:
+        payload = json.loads(raw.decode())
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SatsfyError(f"Peer request failed: {exc}") from exc
     if not isinstance(payload, dict):
         raise SatsfyError("Peer returned an unexpected response.")
@@ -703,7 +918,7 @@ def http_json(method: str, url: str, body: bytes | None = None, timeout: int = 1
 
 class RefuseRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        raise SatsfyError("Peer download redirected. Refusing to follow it.")
+        raise SatsfyError("Peer request redirected. Refusing to follow it.")
 
 
 def fetch_peer_bytes(url: str) -> tuple[bytes, str]:
@@ -724,10 +939,21 @@ def fetch_peer_bytes(url: str) -> tuple[bytes, str]:
     return data, content_type
 
 
+def mark_forward_failed(db: sqlite3.Connection, order_id: int, detail: str) -> None:
+    with db:
+        db.execute(
+            "UPDATE relay_invoices SET forward_status='failed', forward_detail=?, recovery_status='held' WHERE id=? AND forward_status!='paid' AND recovery_status!='refunded'",
+            (detail[:300], order_id),
+        )
+
+
 def forward_origin(db: sqlite3.Connection, args: argparse.Namespace, order: sqlite3.Row) -> None:
     """Pay the origin invoice once. The operator fee stays on this node."""
+    if order["recovery_status"] == "refunded":
+        raise SatsfyError("This payment was refunded. Refusing to pay the origin.")
     expected = int(order["origin_amount_msat"])
     if bolt11_amount_msat(order["origin_bolt11"]) != expected:
+        mark_forward_failed(db, int(order["id"]), "Stored origin invoice amount does not match the BOLT11 amount.")
         raise SatsfyError("Stored origin invoice amount does not match the BOLT11 amount. Refusing to pay it.")
     label = f"satsfy_fwd_{order['id']}"
     try:
@@ -735,22 +961,22 @@ def forward_origin(db: sqlite3.Connection, args: argparse.Namespace, order: sqli
                           [f"bolt11={order['origin_bolt11']}", f"label={label}", f"maxfee={int(order['fee_msat'])}msat", "retry_for=20"],
                           args.network, timeout=40)
     except SatsfyError as exc:
-        with db:
-            db.execute("UPDATE relay_invoices SET forward_status='failed', forward_detail=? WHERE id=? AND forward_status!='paid'", (str(exc)[:300], order["id"]))
+        mark_forward_failed(db, int(order["id"]), str(exc))
         raise
     if result.get("status") != "complete":
-        with db:
-            db.execute("UPDATE relay_invoices SET forward_status='failed', forward_detail=? WHERE id=? AND forward_status!='paid'", ("Lightning pay did not complete.", order["id"]))
+        mark_forward_failed(db, int(order["id"]), "Lightning pay did not complete.")
         raise SatsfyError("Lightning pay to the origin node did not complete.")
-    if "amount_msat" in result:
-        sent = parse_msat(result.get("amount_msat"))
-        if sent != expected:
-            with db:
-                db.execute("UPDATE relay_invoices SET forward_status='failed', forward_detail=? WHERE id=? AND forward_status!='paid'",
-                           (f"Paid {sent} msat; expected {expected}.", order["id"]))
-            raise SatsfyError("Origin payment amount did not match the origin invoice.")
+    reported = result.get("amount_msat")
+    if reported is not None:
+        sent = parse_msat(reported)
+        if sent < expected:
+            mark_forward_failed(db, int(order["id"]), f"Paid {sent} msat; expected {expected}.")
+            raise SatsfyError("Origin payment amount was smaller than the origin invoice.")
     with db:
-        db.execute("UPDATE relay_invoices SET forward_status='paid', forward_detail='' WHERE id=?", (order["id"],))
+        db.execute(
+            "UPDATE relay_invoices SET forward_status='paid', forward_detail='', recovery_status='none' WHERE id=? AND recovery_status!='refunded'",
+            (order["id"],),
+        )
 
 
 def settle_relay_invoice(db: sqlite3.Connection, args: argparse.Namespace, order: sqlite3.Row) -> dict[str, Any]:
@@ -775,8 +1001,16 @@ def settle_relay_invoice(db: sqlite3.Connection, args: argparse.Namespace, order
         db.execute("INSERT INTO node_fees(relay_invoice_id,recipient,amount_msat,created_at) VALUES(?,?,?,?) ON CONFLICT(relay_invoice_id) DO NOTHING",
                    (order["id"], order["operator_name"], order["fee_msat"], paid_at))
     current = db.execute("SELECT * FROM relay_invoices WHERE id=?", (order["id"],)).fetchone()
+    if current["recovery_status"] == "refunded":
+        return {"status": "paid", "forward_status": current["forward_status"], "recovery": "refunded",
+                "received_msat": received, "refund_bolt11": current["refund_bolt11"]}
     if current["forward_status"] != "paid":
-        forward_origin(db, args, current)
+        try:
+            forward_origin(db, args, current)
+        except SatsfyError as exc:
+            current = db.execute("SELECT * FROM relay_invoices WHERE id=?", (order["id"],)).fetchone()
+            return {"status": "paid", "forward_status": "failed", "recovery": "held", "received_msat": received,
+                    "error": str(exc), "refund_url": f"/api/invoices/{current['payment_hash']}/refund"}
         current = db.execute("SELECT * FROM relay_invoices WHERE id=?", (order["id"],)).fetchone()
     origin_status = http_json("GET", current["origin_status_url"])
     download_url = origin_status.get("download_url")
@@ -790,9 +1024,60 @@ def settle_relay_invoice(db: sqlite3.Connection, args: argparse.Namespace, order
         db.execute("DELETE FROM relay_downloads WHERE expires_at < ?", (int(time.time()),))
         db.execute("INSERT INTO relay_downloads(token_hash,relay_invoice_id,expires_at,created_at) VALUES(?,?,?,?)",
                    (hashlib.sha256(token.encode()).hexdigest(), current["id"], expires, now()))
-    return {"status": "paid", "forward_status": "paid", "received_msat": received,
+    return {"status": "paid", "forward_status": "paid", "recovery": "none", "received_msat": received,
             "operator_fee_sats": int(current["fee_msat"]) // 1000,
             "download_url": f"/api/relay-downloads/{token}", "download_expires_at": expires}
+
+
+def refund_relay_invoice(db: sqlite3.Connection, args: argparse.Namespace, order: sqlite3.Row, bolt11: str) -> dict[str, Any]:
+    """Pay one refund invoice for the full amount the buyer already paid this relay."""
+    current = db.execute("SELECT * FROM relay_invoices WHERE id=?", (order["id"],)).fetchone()
+    if current["status"] != "paid":
+        raise SatsfyError("Only a paid relay invoice can be refunded.")
+    if current["forward_status"] == "paid":
+        raise SatsfyError("The origin was already paid. A refund is not available.")
+    if current["recovery_status"] == "refunded":
+        raise SatsfyError("This payment was already refunded.")
+    expected = int(current["amount_msat"])
+    if bolt11_amount_msat(bolt11) != expected:
+        raise SatsfyError("Refund invoice amount must equal the amount the buyer paid.")
+    label = f"satsfy_refund_{current['id']}"
+    try:
+        result = cln_call(
+            args.lightning_cli, args.rpc_file, "pay",
+            [f"bolt11={bolt11}", f"label={label}", f"maxfee={int(current['fee_msat'])}msat", "retry_for=20"],
+            args.network, timeout=40,
+        )
+    except SatsfyError as exc:
+        with db:
+            db.execute(
+                "UPDATE relay_invoices SET recovery_status='held', refund_detail=? WHERE id=? AND recovery_status!='refunded'",
+                (str(exc)[:300], current["id"]),
+            )
+        raise
+    if result.get("status") != "complete":
+        with db:
+            db.execute(
+                "UPDATE relay_invoices SET recovery_status='held', refund_detail=? WHERE id=? AND recovery_status!='refunded'",
+                ("Refund payment did not complete.", current["id"]),
+            )
+        raise SatsfyError("Refund payment did not complete.")
+    reported = result.get("amount_msat")
+    if reported is not None and parse_msat(reported) < expected:
+        with db:
+            db.execute(
+                "UPDATE relay_invoices SET recovery_status='held', refund_detail=? WHERE id=? AND recovery_status!='refunded'",
+                (f"Refund paid {parse_msat(reported)} msat; expected {expected}.", current["id"]),
+            )
+        raise SatsfyError("Refund payment was smaller than the amount the buyer paid.")
+    with db:
+        updated = db.execute(
+            "UPDATE relay_invoices SET recovery_status='refunded', refund_bolt11=?, refund_detail='' WHERE id=? AND forward_status!='paid' AND recovery_status!='refunded'",
+            (bolt11, current["id"]),
+        ).rowcount
+    if not updated:
+        raise SatsfyError("This payment was already refunded.")
+    return {"status": "paid", "recovery": "refunded", "refund_bolt11": bolt11, "received_msat": expected}
 
 
 def create_relay_invoice(db: sqlite3.Connection, args: argparse.Namespace, peer: sqlite3.Row, stem_id: int) -> dict[str, Any]:
@@ -851,13 +1136,53 @@ def command_peer(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     print(f"Removed peer #{args.id}.")
 
 
-def command_fees(_args: argparse.Namespace, db: sqlite3.Connection) -> None:
+def fee_totals(db: sqlite3.Connection) -> tuple[int, int]:
     hosted = db.execute("SELECT COALESCE(SUM(amount_msat),0) AS amount FROM royalty_credits WHERE destination='this lightning node'").fetchone()["amount"]
-    relayed = db.execute("SELECT COALESCE(SUM(amount_msat),0) AS amount FROM node_fees").fetchone()["amount"]
-    print(f"Hosting fees: {format_amount(int(hosted))}")
-    print(f"Relay fees:   {format_amount(int(relayed))}")
-    print(f"Total:        {format_amount(int(hosted) + int(relayed))}")
-    print("These are sats received by this Lightning node. Collaborator splits are not included.")
+    relayed = db.execute(
+        "SELECT COALESCE(SUM(n.amount_msat),0) AS amount FROM node_fees n JOIN relay_invoices r ON r.id=n.relay_invoice_id WHERE r.recovery_status!='refunded'"
+    ).fetchone()["amount"]
+    return int(hosted), int(relayed)
+
+
+def command_fees(_args: argparse.Namespace, db: sqlite3.Connection) -> None:
+    hosted, relayed = fee_totals(db)
+    print(f"Hosting fees: {format_amount(hosted)}")
+    print(f"Relay fees:   {format_amount(relayed)}")
+    print(f"Total:        {format_amount(hosted + relayed)}")
+    print("These are sats received by this Lightning node. Refunded relay sales are not included. Collaborator splits are not included.")
+
+
+def command_payouts(args: argparse.Namespace, db: sqlite3.Connection) -> None:
+    if not args.pay_collaborators:
+        print("Collaborator payouts are off. Pass --pay-collaborators to keysend stored compressed pubkeys.")
+        print("Other destinations stay ledger notes.")
+        return
+    for line in settle_collaborators(db, args):
+        print(line)
+
+
+def command_relay(args: argparse.Namespace, db: sqlite3.Connection) -> None:
+    if args.relay_command == "list":
+        rows = db.execute(
+            "SELECT id,payment_hash,status,forward_status,recovery_status,amount_msat,fee_msat,origin_url FROM relay_invoices ORDER BY id"
+        ).fetchall()
+        if not rows:
+            print("No relayed sales yet.")
+            return
+        for row in rows:
+            print(
+                f"#{row['id']} {row['status']}/{row['forward_status']}/{row['recovery_status']} "
+                f"{format_amount(row['amount_msat'])} fee {format_amount(row['fee_msat'])} {row['origin_url']} {row['payment_hash']}"
+            )
+        return
+    payment_hash = args.payment_hash.lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", payment_hash):
+        raise SatsfyError("Payment hash must be 64 hexadecimal characters.")
+    order = db.execute("SELECT * FROM relay_invoices WHERE payment_hash=?", (payment_hash,)).fetchone()
+    if not order:
+        raise SatsfyError("No relayed invoice with that payment hash.")
+    result = refund_relay_invoice(db, args, order, args.bolt11.strip())
+    print(f"Refund sent. Recovery is {result['recovery']}.")
 
 
 def command_serve(args: argparse.Namespace, db: sqlite3.Connection) -> None:
@@ -869,7 +1194,7 @@ def command_serve(args: argparse.Namespace, db: sqlite3.Connection) -> None:
         print("WARNING: server is bound to a non-loopback interface. Put it behind HTTPS and a firewall before public use.", file=sys.stderr)
     print(f"Satsfy node listening at http://{host}:{port}")
     print(f"Operator fee: {fee} sats per sale, kept by {name} in this Lightning wallet.")
-    print("GET /api/node · GET /api/network · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
+    print("GET /api/node · GET /api/network · GET /api/fees · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
     print("Paid downloads are bearer links. Keep this server private or put it behind HTTPS/TLS.")
     try:
         httpd.serve_forever(poll_interval=0.5)
@@ -959,7 +1284,12 @@ def make_server(args: argparse.Namespace):
                 if path == "/api/node":
                     fee = operator_fee_sats(args)
                     self.reply_json(200, {"software": "satsfy", "name": operator_name(args), "fee_sats": fee,
-                                          "network": args.network or "bitcoin"})
+                                          "network": args.network or "bitcoin", "pay_collaborators": bool(getattr(args, "pay_collaborators", False))})
+                    return
+                if path == "/api/fees":
+                    with database(db_path) as db2:
+                        hosted, relayed = fee_totals(db2)
+                    self.reply_json(200, {"hosting_msat": hosted, "relay_msat": relayed, "total_msat": hosted + relayed})
                     return
                 if path == "/api/network":
                     fee = operator_fee_sats(args)
@@ -1008,6 +1338,7 @@ def make_server(args: argparse.Namespace):
                         status = remote.get("status")
                         if status == "paid":
                             _first_record, received = record_paid_invoice(db2, current, remote)
+                            settle_collaborators(db2, args)
                             token = secrets_token()
                             expires = int(time.time()) + args.poll_expiry
                             with db2:
@@ -1064,6 +1395,7 @@ def make_server(args: argparse.Namespace):
                         status = remote.get("status")
                         if status == "paid":
                             _first_record, received = record_paid_invoice(db2, local, remote)
+                            settle_collaborators(db2, args)
                             token = secrets_token()
                             expires = int(time.time()) + args.poll_expiry
                             with db2:
@@ -1224,6 +1556,7 @@ def make_server(args: argparse.Namespace):
                             status = remote.get("status")
                             if status == 'paid':
                                 record_paid_invoice(db2, current, remote)
+                                settle_collaborators(db2, args)
                                 current = db2.execute("SELECT c.chunk_index,i.* FROM stream_chunks c JOIN invoices i ON i.id=c.invoice_id WHERE c.stream_id=? ORDER BY c.chunk_index DESC LIMIT 1", (stream['id'],)).fetchone()
                             elif status == 'expired':
                                 with db2:
@@ -1246,6 +1579,31 @@ def make_server(args: argparse.Namespace):
                     self.reply_json(503, {"error": str(e)}); return
                 except (OSError, sqlite3.Error) as e:
                     self.reply_error(e); return
+            refund_match = re.fullmatch(r"/api/invoices/([0-9a-fA-F]{64})/refund", post_path)
+            if refund_match:
+                if self.limited():
+                    self.reply_json(429, {"error": "Refund request rate limit reached. Try again later."}); return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length < 2 or length > 4096:
+                        self.reply_json(413, {"error": "Refund body must be under 4096 bytes."}); return
+                    try:
+                        body = json.loads(self.rfile.read(length))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        self.reply_json(400, {"error": "Refund body must be JSON."}); return
+                    bolt11 = body.get("bolt11") if isinstance(body, dict) else None
+                    if not isinstance(bolt11, str):
+                        self.reply_json(400, {"error": "JSON body needs a string bolt11 field."}); return
+                    with database(db_path) as db2:
+                        order = db2.execute("SELECT * FROM relay_invoices WHERE payment_hash=?", (refund_match.group(1).lower(),)).fetchone()
+                        if not order:
+                            self.reply_json(404, {"error": "Refunds are for relayed payments held on this node."}); return
+                        self.reply_json(200, refund_relay_invoice(db2, args, order, bolt11.strip()))
+                except SatsfyError as exc:
+                    self.reply_json(503, {"error": str(exc)})
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    self.reply_error(exc)
+                return
             relay_match = re.fullmatch(r"/api/network/peers/(\d+)/stems/(\d+)/invoice", post_path)
             if relay_match:
                 if self.limited():
@@ -1298,7 +1656,7 @@ def command_credits(_args: argparse.Namespace, db: sqlite3.Connection) -> None:
     if not rows:
         print("No confirmed payments or royalty credits yet.")
         return
-    print("Confirmed royalty credits (unpaid balances are informational; nothing is forwarded):")
+    print("Confirmed royalty credits. Pubkey destinations are keyed only when --pay-collaborators is set:")
     for r in rows:
         dest = r['destination'] or "destination not configured"
         print(f"  {r['recipient']:<24} {format_amount(r['amount']):>14}  {dest}")
@@ -1338,7 +1696,142 @@ def command_provenance_note(args: argparse.Namespace, db: sqlite3.Connection) ->
         db.execute("INSERT INTO provenance(stem_id,txid,noted_at) VALUES(?,?,?) ON CONFLICT(stem_id) DO UPDATE SET txid=excluded.txid,noted_at=excluded.noted_at",
                    (args.id, args.txid.lower(), now()))
     print(f"Recorded transaction reference for stem #{args.id} ({stem['name']}).")
-    print("The reference is not independently verified as an Ordinals inscription.")
+    print("The reference is not independently verified as an Ordinals inscription. Use inscribe --commit to ask ord.")
+
+
+INSCRIPTION_ID_RE = re.compile(r"^[0-9a-fA-F]{64}i\d+$")
+
+
+def parse_ord_inscription(output: str) -> tuple[str, str]:
+    """Read a reveal txid and inscription id from ord's JSON or labeled text. Do not invent either."""
+    text = output.strip()
+    reveal = ""
+    inscription_id = ""
+    parsed: Any = None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(text[start:end + 1])
+            except json.JSONDecodeError:
+                parsed = None
+    if isinstance(parsed, dict):
+        reveal = str(parsed.get("reveal") or parsed.get("txid") or "")
+        inscriptions = parsed.get("inscriptions")
+        if isinstance(inscriptions, list) and inscriptions:
+            first = inscriptions[0]
+            if isinstance(first, dict):
+                inscription_id = str(first.get("id") or first.get("inscription_id") or "")
+            elif isinstance(first, str):
+                inscription_id = first
+        if not inscription_id:
+            inscription_id = str(parsed.get("inscription_id") or parsed.get("inscription") or "")
+    if not INSCRIPTION_ID_RE.fullmatch(inscription_id):
+        found = re.search(r"\b([0-9a-fA-F]{64}i\d+)\b", text)
+        inscription_id = found.group(1) if found else ""
+    if not TXID_RE.fullmatch(reveal):
+        labeled = re.search(r"\breveal\b[^0-9a-fA-F]{0,40}([0-9a-fA-F]{64})", text, re.IGNORECASE)
+        if not labeled:
+            labeled = re.search(r"\btxid\b[^0-9a-fA-F]{0,40}([0-9a-fA-F]{64})", text, re.IGNORECASE)
+        reveal = labeled.group(1) if labeled else ""
+    if not TXID_RE.fullmatch(reveal):
+        prefix = inscription_id[:64].lower() if inscription_id else ""
+        standalone = [item for item in re.findall(r"\b([0-9a-fA-F]{64})\b", text) if item.lower() != prefix]
+        reveal = standalone[0] if len(standalone) == 1 else ""
+    if TXID_RE.fullmatch(reveal) and INSCRIPTION_ID_RE.fullmatch(inscription_id):
+        return reveal.lower(), inscription_id.lower()
+    return "", ""
+
+
+def command_inscribe(args: argparse.Namespace, db: sqlite3.Connection) -> None:
+    stem = get_stem(db, args.id)
+    if not args.commit:
+        raise SatsfyError("Inscribing spends bitcoin and cannot be undone. Re-run with --commit after you have checked the file and the fee rate.")
+    if not shutil.which(args.ord_cli) and not Path(args.ord_cli).is_file():
+        raise SatsfyError(f"Cannot find ord ({args.ord_cli}). Install ord and retry.")
+    cmd = [args.ord_cli]
+    network_flag = {"regtest": "--regtest", "signet": "--signet", "testnet": "--testnet", "testnet4": "--testnet4"}.get(args.network or "")
+    if network_flag:
+        cmd.append(network_flag)
+    if args.ord_data_dir:
+        cmd.extend(["--data-dir", str(Path(args.ord_data_dir).expanduser())])
+    cmd.extend(["wallet", "inscribe", "--file", stem["path"]])
+    if args.fee_rate is not None:
+        if args.fee_rate < 1:
+            raise SatsfyError("Fee rate must be at least 1 sat/vB.")
+        cmd.extend(["--fee-rate", str(args.fee_rate)])
+    try:
+        result = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SatsfyError(f"ord could not run: {exc}") from exc
+    output = result.stdout or ""
+    if result.stderr:
+        output = f"{output}\n{result.stderr}"
+    if result.returncode:
+        raise SatsfyError(f"ord failed: {output.strip()[:400]}")
+    reveal, inscription_id = parse_ord_inscription(output)
+    if not reveal or not inscription_id:
+        raise SatsfyError("ord finished without a reveal transaction and an inscription id. Nothing was recorded.")
+    with db:
+        db.execute(
+            "INSERT INTO provenance(stem_id,txid,inscription_id,noted_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(stem_id) DO UPDATE SET txid=excluded.txid, inscription_id=excluded.inscription_id, noted_at=excluded.noted_at",
+            (stem["id"], reveal, inscription_id, now()),
+        )
+    print(f"Recorded reveal {reveal} and inscription {inscription_id} for stem #{stem['id']} ({stem['name']}).")
+    print("Those values are what ord printed. Satsfy did not re-check them on chain.")
+
+
+def command_zap_verify(args: argparse.Namespace, _db: sqlite3.Connection) -> None:
+    path = Path(args.event).expanduser()
+    try:
+        event = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SatsfyError(f"Could not read the zap event: {exc}") from exc
+    if not isinstance(event, dict) or event.get("kind") != 9735:
+        raise SatsfyError("Zap receipt must be a JSON object of kind 9735.")
+    tags = event.get("tags")
+    if not isinstance(tags, list):
+        raise SatsfyError("Zap receipt needs a tags array.")
+
+    def tag_value(name: str) -> str | None:
+        for item in tags:
+            if isinstance(item, list) and len(item) >= 2 and item[0] == name and isinstance(item[1], str):
+                return item[1]
+        return None
+
+    bolt11 = tag_value("bolt11")
+    description = tag_value("description")
+    recipient = tag_value("p")
+    if not bolt11 or description is None or not recipient or not re.fullmatch(r"[0-9a-fA-F]{64}", recipient):
+        raise SatsfyError("Zap receipt needs bolt11, description, and a 64-hex p tag.")
+    try:
+        request = json.loads(description)
+    except json.JSONDecodeError as exc:
+        raise SatsfyError("Zap description is not JSON.") from exc
+    if not isinstance(request, dict) or request.get("kind") != 9734:
+        raise SatsfyError("Zap description must be a kind 9734 request.")
+    digest = hashlib.sha256(description.encode("utf-8")).digest()
+    hashed = bolt11_description_hash(bolt11)
+    if hashed is None:
+        raise SatsfyError("BOLT11 invoice has no description hash.")
+    if not hmac.compare_digest(digest, hashed):
+        raise SatsfyError("Zap description hash does not match the invoice.")
+    print("Description hash matches the invoice (SHA-256).")
+    nak = shutil.which(args.nak) or (args.nak if Path(args.nak).is_file() else "")
+    if not nak:
+        print("Signature was not checked. Install NAK and run this command again to verify the secp256k1 signature.")
+        return
+    try:
+        result = subprocess.run([nak, "verify"], input=json.dumps(event), text=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SatsfyError(f"NAK could not check the signature: {exc}") from exc
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise SatsfyError(f"NAK did not accept the signature: {detail[:300]}")
+    print("Signature checked with NAK.")
 
 
 def command_nostr_draft(args: argparse.Namespace, db: sqlite3.Connection) -> None:
@@ -1505,6 +1998,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--network", choices=("bitcoin", "testnet", "testnet4", "signet", "regtest"), default=os.environ.get("LIGHTNING_NETWORK"), help="Optional Core Lightning network selector")
     p.add_argument("--operator-fee", type=int, default=0, help="Sats this node adds to each sale and keeps in its Lightning wallet")
     p.add_argument("--operator-name", default="Node", help="Name credited for the operator fee")
+    p.add_argument("--pay-collaborators", action="store_true", help="Keysend royalty credits whose destination is a compressed secp256k1 pubkey")
     sub = p.add_subparsers(dest="command", required=True)
     add = sub.add_parser("add", help="Add an audio stem to your local catalog")
     add.add_argument("path"); add.add_argument("--name"); add.add_argument("--price", type=int, required=True)
@@ -1537,6 +2031,19 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument("id", type=int); play.add_argument("--player"); play.set_defaults(func=command_play)
     prov = sub.add_parser("inscription-note", help="Record a user-supplied inscription transaction reference")
     prov.add_argument("id", type=int); prov.add_argument("txid"); prov.set_defaults(func=command_provenance_note)
+    inscribe = sub.add_parser("inscribe", help="Ask ord to inscribe a stem and record only the reveal it prints")
+    inscribe.add_argument("id", type=int)
+    inscribe.add_argument("--commit", action="store_true", help="Spend bitcoin. Required, because an inscription cannot be undone.")
+    inscribe.add_argument("--ord-cli", default="ord")
+    inscribe.add_argument("--fee-rate", type=int)
+    inscribe.add_argument("--ord-data-dir")
+    inscribe.set_defaults(func=command_inscribe)
+    zap = sub.add_parser("zap-verify", help="Check a NIP-57 kind 9735 receipt against its invoice description hash")
+    zap.add_argument("event")
+    zap.add_argument("--nak", default="nak")
+    zap.set_defaults(func=command_zap_verify)
+    payouts = sub.add_parser("payouts", help="Keysend unpaid collaborator credits to stored compressed pubkeys")
+    payouts.set_defaults(func=command_payouts)
     nostr = sub.add_parser("nostr-draft", help="Create an unsigned local Nostr release-event draft")
     nostr.add_argument("id", type=int); nostr.add_argument("--output", default="satsfy-nostr-draft.json")
     nostr.add_argument("--zap-recipient", action="append", default=[], metavar="PUBKEY,RELAY,WEIGHT", help="Add a NIP-57 zap split tag; repeat for each recipient")
@@ -1568,12 +2075,20 @@ def build_parser() -> argparse.ArgumentParser:
     session_end.add_argument("session_id", type=int); session_end.set_defaults(func=command_session_handle, action="end")
     peer = sub.add_parser("peer", help="Remember another Satsfy node")
     peer_commands = peer.add_subparsers(dest="peer_command", required=True)
-    peer_add = peer_commands.add_parser("add", help="Add a node by its http or https URL")
+    peer_add = peer_commands.add_parser("add", help="Add a node by its HTTPS URL. HTTP is accepted only for localhost.")
     peer_add.add_argument("url"); peer_add.set_defaults(func=command_peer)
     peer_list = peer_commands.add_parser("list", help="List remembered nodes"); peer_list.set_defaults(func=command_peer)
     peer_remove = peer_commands.add_parser("remove", help="Forget a node")
     peer_remove.add_argument("id", type=int); peer_remove.set_defaults(func=command_peer)
     fees = sub.add_parser("fees", help="Show sats this node kept as operator fees"); fees.set_defaults(func=command_fees)
+    relay = sub.add_parser("relay", help="List relayed sales or refund one that did not reach the origin")
+    relay_commands = relay.add_subparsers(dest="relay_command", required=True)
+    relay_list = relay_commands.add_parser("list", help="List relayed sales and their recovery state")
+    relay_list.set_defaults(func=command_relay)
+    relay_refund = relay_commands.add_parser("refund", help="Pay a buyer refund invoice for a held relay sale")
+    relay_refund.add_argument("payment_hash")
+    relay_refund.add_argument("bolt11")
+    relay_refund.set_defaults(func=command_relay)
 
     def add_listen_arguments(target: argparse.ArgumentParser) -> None:
         target.add_argument("--host", default="127.0.0.1"); target.add_argument("--port", type=int, default=8000)
@@ -1593,7 +2108,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command in ("invoice", "sync") and not args.rpc_file:
+        needs_lightning = args.command in ("invoice", "sync") or (
+            args.command == "payouts" and args.pay_collaborators
+        ) or (args.command == "relay" and getattr(args, "relay_command", "") == "refund")
+        if needs_lightning and not args.rpc_file:
             raise SatsfyError("Set LIGHTNING_RPC to your Core Lightning RPC socket, or pass --rpc-file.")
         with database(args.db) as db:
             args.func(args, db)
