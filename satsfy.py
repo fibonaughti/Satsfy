@@ -228,6 +228,33 @@ def connect(db_path: Path) -> sqlite3.Connection:
         pass_id INTEGER NOT NULL REFERENCES passes(id) ON DELETE CASCADE,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS pass_credits (
+        id INTEGER PRIMARY KEY,
+        pass_id INTEGER NOT NULL REFERENCES passes(id) ON DELETE CASCADE,
+        stem_id INTEGER NOT NULL,
+        recipient TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        amount_msat INTEGER NOT NULL CHECK(amount_msat >= 0),
+        created_at TEXT NOT NULL,
+        UNIQUE(pass_id, stem_id, recipient, destination)
+      );
+      CREATE TABLE IF NOT EXISTS pass_payouts (
+        id INTEGER PRIMARY KEY,
+        pass_credit_id INTEGER NOT NULL UNIQUE REFERENCES pass_credits(id) ON DELETE RESTRICT,
+        destination TEXT NOT NULL,
+        amount_msat INTEGER NOT NULL CHECK(amount_msat > 0),
+        label TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK(status IN ('pending','paid','failed')),
+        detail TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS claims (
+        stem_id INTEGER PRIMARY KEY REFERENCES stems(id) ON DELETE CASCADE,
+        sha256 TEXT NOT NULL,
+        pubkey TEXT NOT NULL,
+        event_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
     """)
     # Upgrade databases created by earlier Satsfy builds.
     columns = {row[1] for row in db.execute("PRAGMA table_info(stems)")}
@@ -662,7 +689,98 @@ def public_stem(row: sqlite3.Row, fee: int) -> dict[str, Any]:
     data = dict(row)
     data["operator_fee_sats"] = fee
     data["total_sats"] = int(data["price_sats"]) + fee
+    data.setdefault("claim_pubkey", "")
     return data
+
+
+def published_stem_views(db: sqlite3.Connection, fee: int) -> list[dict[str, Any]]:
+    rows = db.execute("SELECT id,name,price_sats,sha256,license,owner,maker,maker_detail FROM stems WHERE published=1 ORDER BY id").fetchall()
+    claims = {int(item["stem_id"]): item for item in db.execute("SELECT stem_id,sha256,pubkey FROM claims")}
+    views = []
+    for row in rows:
+        view = public_stem(row, fee)
+        claim = claims.get(int(row["id"]))
+        if claim and hmac.compare_digest(str(claim["sha256"]), str(row["sha256"])):
+            view["claim_pubkey"] = str(claim["pubkey"]).lower()
+        views.append(view)
+    return views
+
+
+def public_url(args: argparse.Namespace) -> str:
+    """Buyer address after HTTPS is in front of this node. It does not change the bind address."""
+    raw = str(getattr(args, "public_url", "") or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    local = host in {"localhost", "127.0.0.1", "::1"}
+    if parsed.scheme == "http" and not local:
+        raise SatsfyError("A public URL uses HTTPS. HTTP is only for localhost.")
+    if parsed.scheme not in {"https", "http"} or not host:
+        raise SatsfyError("Public URL must be an http:// or https:// address.")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise SatsfyError("Public URL must not include a username, query, or fragment.")
+    return raw.rstrip("/")
+
+
+def _msat_field(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value
+    return parse_msat(value)
+
+
+def channel_receivable_msat(args: argparse.Namespace) -> int | None:
+    """Sats this node can still receive, when Core Lightning lists channels. None means unknown."""
+    try:
+        body = cln_call(args.lightning_cli, args.rpc_file, "listpeerchannels", [], args.network, timeout=15)
+    except SatsfyError:
+        return None
+    channels = body.get("channels")
+    if not isinstance(channels, list) or not channels:
+        return None
+    return sum(_msat_field(ch.get("receivable_msat")) for ch in channels if isinstance(ch, dict))
+
+
+def require_receivable(args: argparse.Namespace, amount_sats: int) -> None:
+    receivable = channel_receivable_msat(args)
+    if receivable is None:
+        return
+    if receivable < amount_sats * 1000:
+        raise SatsfyError(
+            f"This node can receive {receivable // 1000} sats. The invoice needs {amount_sats} sats. "
+            "Open a channel with room to receive before selling."
+        )
+
+
+def spendable_msat(args: argparse.Namespace) -> int | None:
+    try:
+        body = cln_call(args.lightning_cli, args.rpc_file, "listfunds", [], args.network, timeout=15)
+    except SatsfyError:
+        return None
+    total = 0
+    seen = False
+    for channel in body.get("channels") or []:
+        if isinstance(channel, dict) and "spendable_msat" in channel:
+            seen = True
+            total += _msat_field(channel.get("spendable_msat"))
+    for output in body.get("outputs") or []:
+        if isinstance(output, dict) and output.get("status") == "confirmed" and output.get("reserved") is not True:
+            seen = True
+            total += _msat_field(output.get("amount_msat"))
+    return total if seen else None
+
+
+def allocate_by_weights(total: int, weights: list[int]) -> list[int]:
+    whole = sum(weights)
+    raw = [divmod(total * weight, whole) for weight in weights]
+    base = [part for part, _remainder in raw]
+    left = total - sum(base)
+    order = sorted(range(len(raw)), key=lambda i: (raw[i][1], -i), reverse=True)
+    for index in order[:left]:
+        base[index] += 1
+    return base
 
 
 def checked_invoice(invoice: dict[str, Any], total_sats: int) -> tuple[str, str]:
@@ -682,6 +800,7 @@ def create_stem_invoice(db: sqlite3.Connection, args: argparse.Namespace, stem: 
     """Create one BOLT11 invoice for the stem price plus this node's fee."""
     fee = operator_fee_sats(args)
     total = int(stem["price_sats"]) + fee
+    require_receivable(args, total)
     label = f"satsfy_{stem['id']}_{uuid.uuid4().hex[:16]}"
     description = f"Satsfy stem #{stem['id']}: {stem['name']}"[:120]
     invoice = cln_call(args.lightning_cli, args.rpc_file, "invoice",
@@ -699,12 +818,13 @@ def create_stem_invoice(db: sqlite3.Connection, args: argparse.Namespace, stem: 
 
 
 def create_pass_invoice(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
-    """One invoice for play access on this node. It does not split stem royalties."""
+    """One invoice for play on this node. When paid, pubkey collaborators share it."""
     offer = subscription_offer(args)
     if not offer["offered"]:
         raise SatsfyError("This node is not offering a pass.")
     total = int(offer["price_sats"])
     days = int(offer["days"])
+    require_receivable(args, total)
     label = f"satsfy_pass_{uuid.uuid4().hex[:16]}"
     description = f"Satsfy pass {days} days"[:120]
     invoice = cln_call(args.lightning_cli, args.rpc_file, "invoice",
@@ -734,8 +854,12 @@ def settle_pass(db: sqlite3.Connection, args: argparse.Namespace, local: sqlite3
         if local["status"] != "paid":
             expires = int(time.time()) + int(local["days"]) * 86400
             with db:
-                db.execute("UPDATE passes SET status='paid',paid_at=?,expires_at=? WHERE id=? AND status='unpaid'", (now(), expires, local["id"]))
+                updated = db.execute("UPDATE passes SET status='paid',paid_at=?,expires_at=? WHERE id=? AND status='unpaid'", (now(), expires, local["id"])).rowcount
+                if updated:
+                    record_pass_credits(db, int(local["id"]), received)
             local = db.execute("SELECT * FROM passes WHERE id=?", (local["id"],)).fetchone()
+        for _line in settle_collaborators(db, args):
+            pass
         expires_at = int(local["expires_at"] or 0)
         if expires_at < int(time.time()):
             return {"status": "paid", "kind": "pass", "expired": True, "expires_at": expires_at, "days": int(local["days"])}
@@ -769,6 +893,34 @@ def command_invoice(args: argparse.Namespace, db: sqlite3.Connection) -> None:
         print("Collaborator shares stay in the local ledger. Pass --pay-collaborators to keysend compressed pubkeys.")
 
 
+def record_pass_credits(db: sqlite3.Connection, pass_id: int, received_msat: int) -> None:
+    """Split one pass payment across the stems published at that moment."""
+    if db.execute("SELECT 1 FROM pass_credits WHERE pass_id=? LIMIT 1", (pass_id,)).fetchone():
+        return
+    stems = db.execute("SELECT id, price_sats FROM stems WHERE published=1 ORDER BY id").fetchall()
+    if not stems or received_msat <= 0:
+        return
+    weights = [max(int(stem["price_sats"]), 0) for stem in stems]
+    if sum(weights) <= 0:
+        weights = [1] * len(stems)
+    for stem, stem_amount in zip(stems, allocate_by_weights(received_msat, weights)):
+        if stem_amount <= 0:
+            continue
+        rows = db.execute(
+            "SELECT recipient,basis_points,destination FROM splits WHERE stem_id=? ORDER BY ordinal",
+            (stem["id"],),
+        ).fetchall()
+        if not rows or sum(int(row["basis_points"]) for row in rows) != 10000:
+            continue
+        for row, amount in zip(rows, split_msats(stem_amount, rows)):
+            if amount <= 0:
+                continue
+            db.execute(
+                "INSERT INTO pass_credits(pass_id,stem_id,recipient,destination,amount_msat,created_at) VALUES(?,?,?,?,?,?)",
+                (pass_id, stem["id"], row["recipient"], row["destination"] or "", amount, now()),
+            )
+
+
 def split_msats(total: int, shares: list[sqlite3.Row]) -> list[int]:
     # Integer largest-remainder allocation avoids floating-point rounding drift.
     raw = [divmod(total * row['basis_points'], 10000) for row in shares]
@@ -788,6 +940,9 @@ def command_sync(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     pending = db.execute("SELECT * FROM invoices WHERE status='unpaid' ORDER BY id").fetchall()
     if not pending:
         print("No unpaid invoices to check.")
+        if getattr(args, "pay_collaborators", False):
+            for line in settle_collaborators(db, args):
+                print(f"  {line}")
         return
     changed = 0
     for local in pending:
@@ -879,14 +1034,41 @@ def record_paid_invoice(db: sqlite3.Connection, local: sqlite3.Row, remote: dict
 PUBKEY_RE = re.compile(r"^0[23][0-9a-fA-F]{64}$")
 
 
+def held_collaborator_msat(db: sqlite3.Connection) -> int:
+    """Pubkey shares whose keysend was started and has not completed. The wallet must keep this much."""
+    queries = (
+        "SELECT c.destination AS destination, c.amount_msat AS amount_msat, p.status AS status "
+        "FROM royalty_credits c JOIN payouts p ON p.credit_id=c.id WHERE p.status!='paid'",
+        "SELECT c.destination AS destination, c.amount_msat AS amount_msat, p.status AS status "
+        "FROM pass_credits c JOIN pass_payouts p ON p.pass_credit_id=c.id WHERE p.status!='paid'",
+    )
+    total = 0
+    for query in queries:
+        for row in db.execute(query):
+            if row["status"] in ("pending", "failed") and PUBKEY_RE.fullmatch(str(row["destination"] or "")):
+                total += int(row["amount_msat"])
+    return total
+
+
+def refuse_if_spends_hold(db: sqlite3.Connection, args: argparse.Namespace, pay_msat: int) -> None:
+    held = held_collaborator_msat(db)
+    if held <= 0 or pay_msat <= 0:
+        return
+    spendable = spendable_msat(args)
+    if spendable is None or spendable - pay_msat < held:
+        raise SatsfyError(
+            f"This wallet is holding {format_amount(held)} for collaborators whose keysend has not completed. This payment was refused."
+        )
+
+
 def settle_collaborators(db: sqlite3.Connection, args: argparse.Namespace) -> list[str]:
     """Keysend pubkey credits when the operator asked for payouts. Other destinations stay notes."""
     if not getattr(args, "pay_collaborators", False):
         return ["Credits are ledger entries only; no onward payments were sent."]
     credits = db.execute("SELECT * FROM royalty_credits ORDER BY id").fetchall()
-    if not credits:
-        return ["No collaborator credits to pay."]
-    return [pay_one_credit(db, args, credit) for credit in credits]
+    lines = [pay_one_credit(db, args, credit) for credit in credits]
+    lines.extend(pay_pass_credits(db, args))
+    return lines or ["No collaborator credits to pay."]
 
 
 def pay_one_credit(db: sqlite3.Connection, args: argparse.Namespace, credit: sqlite3.Row) -> str:
@@ -913,6 +1095,18 @@ def pay_one_credit(db: sqlite3.Connection, args: argparse.Namespace, credit: sql
             existing = db.execute("SELECT status FROM payouts WHERE credit_id=?", (credit["id"],)).fetchone()
             if existing and existing["status"] == "paid":
                 return f"{who}: {format_amount(amount)} keysend already sent to {destination}."
+    status, detail = keysend_result(args, destination, amount, label)
+    with db:
+        db.execute(
+            "UPDATE payouts SET status=?, detail=? WHERE credit_id=? AND status!='paid'",
+            (status, detail, credit["id"]),
+        )
+    if status != "paid":
+        return f"{who}: keysend failed. {detail} {format_amount(amount)} stays held in this wallet."
+    return f"{who}: keysend {format_amount(amount)} to {destination}."
+
+
+def keysend_result(args: argparse.Namespace, destination: str, amount: int, label: str) -> tuple[str, str]:
     try:
         result = cln_call(
             args.lightning_cli, args.rpc_file, "keysend",
@@ -920,26 +1114,58 @@ def pay_one_credit(db: sqlite3.Connection, args: argparse.Namespace, credit: sql
             args.network, timeout=40,
         )
     except SatsfyError as exc:
-        with db:
-            db.execute("UPDATE payouts SET status='failed', detail=? WHERE credit_id=? AND status!='paid'", (str(exc)[:300], credit["id"]))
-        return f"{who}: keysend failed. {exc}"
+        return "failed", str(exc)[:300]
     if result.get("status") != "complete":
-        with db:
-            db.execute("UPDATE payouts SET status='failed', detail=? WHERE credit_id=? AND status!='paid'", ("Keysend did not complete.", credit["id"]))
-        return f"{who}: keysend did not complete."
+        return "failed", "Keysend did not complete."
     reported = result.get("amount_msat")
     if reported is not None:
-        sent = parse_msat(reported)
+        try:
+            sent = parse_msat(reported)
+        except SatsfyError as exc:
+            return "failed", str(exc)[:300]
         if sent != amount:
-            with db:
-                db.execute(
-                    "UPDATE payouts SET status='failed', detail=? WHERE credit_id=? AND status!='paid'",
-                    (f"Node reported {sent} msat for a {amount} msat credit.", credit["id"]),
-                )
-            return f"{who}: keysend amount did not match the {format_amount(amount)} credit. It was not marked paid."
-    with db:
-        db.execute("UPDATE payouts SET status='paid', detail='' WHERE credit_id=?", (credit["id"],))
-    return f"{who}: keysend {format_amount(amount)} to {destination}."
+            return "failed", f"Node reported {sent} msat for a {amount} msat credit."
+    return "paid", ""
+
+
+def pay_pass_credits(db: sqlite3.Connection, args: argparse.Namespace) -> list[str]:
+    lines = []
+    credits = db.execute("SELECT * FROM pass_credits ORDER BY id").fetchall()
+    for credit in credits:
+        destination = str(credit["destination"] or "")
+        amount = int(credit["amount_msat"])
+        who = str(credit["recipient"])
+        if not PUBKEY_RE.fullmatch(destination) or amount <= 0:
+            continue
+        destination = destination.lower()
+        existing = db.execute("SELECT status FROM pass_payouts WHERE pass_credit_id=?", (credit["id"],)).fetchone()
+        if existing and existing["status"] == "paid":
+            lines.append(f"{who}: {format_amount(amount)} pass keysend already sent to {destination}.")
+            continue
+        label = f"satsfy_passpay_{credit['id']}"
+        if not existing:
+            try:
+                with db:
+                    db.execute(
+                        "INSERT INTO pass_payouts(pass_credit_id,destination,amount_msat,label,status,detail,created_at) VALUES(?,?,?,?,'pending','',?)",
+                        (credit["id"], destination, amount, label, now()),
+                    )
+            except sqlite3.IntegrityError:
+                existing = db.execute("SELECT status FROM pass_payouts WHERE pass_credit_id=?", (credit["id"],)).fetchone()
+                if existing and existing["status"] == "paid":
+                    lines.append(f"{who}: {format_amount(amount)} pass keysend already sent to {destination}.")
+                    continue
+        status, detail = keysend_result(args, destination, amount, label)
+        with db:
+            db.execute(
+                "UPDATE pass_payouts SET status=?, detail=? WHERE pass_credit_id=? AND status!='paid'",
+                (status, detail, credit["id"]),
+            )
+        if status != "paid":
+            lines.append(f"{who}: pass keysend failed. {detail} {format_amount(amount)} stays held in this wallet.")
+        else:
+            lines.append(f"{who}: pass keysend {format_amount(amount)} to {destination}.")
+    return lines
 
 
 def snapshot_invoice_splits(db: sqlite3.Connection, invoice_id: int, stem_id: int) -> None:
@@ -1114,6 +1340,7 @@ def forward_origin(db: sqlite3.Connection, args: argparse.Namespace, order: sqli
         raise SatsfyError("Stored origin invoice amount does not match the BOLT11 amount. Refusing to pay it.")
     label = f"satsfy_fwd_{order['id']}"
     try:
+        refuse_if_spends_hold(db, args, expected)
         result = cln_call(args.lightning_cli, args.rpc_file, "pay",
                           [f"bolt11={order['origin_bolt11']}", f"label={label}", f"maxfee={int(order['fee_msat'])}msat", "retry_for=20"],
                           args.network, timeout=40)
@@ -1200,6 +1427,7 @@ def refund_relay_invoice(db: sqlite3.Connection, args: argparse.Namespace, order
         raise SatsfyError("Refund invoice amount must equal the amount the buyer paid.")
     label = f"satsfy_refund_{current['id']}"
     try:
+        refuse_if_spends_hold(db, args, expected)
         result = cln_call(
             args.lightning_cli, args.rpc_file, "pay",
             [f"bolt11={bolt11}", f"label={label}", f"maxfee={int(current['fee_msat'])}msat", "retry_for=20"],
@@ -1306,6 +1534,9 @@ def command_fees(_args: argparse.Namespace, db: sqlite3.Connection) -> None:
     print(f"Hosting fees: {format_amount(hosted)}")
     print(f"Relay fees:   {format_amount(relayed)}")
     print(f"Total:        {format_amount(hosted + relayed)}")
+    held = held_collaborator_msat(db)
+    outside = " A payment sent with lightning-cli is outside this check." if held else ""
+    print(f"Held for collaborators: {format_amount(held)}.{outside}")
     print("These are sats received by this Lightning node. Refunded relay sales are not included. Collaborator splits are not included.")
 
 
@@ -1352,7 +1583,15 @@ def command_serve(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     print(f"Satsfy node listening at http://{host}:{port}")
     offer = subscription_offer(args)
     if offer["offered"]:
-        print(f"Pass: {offer['price_sats']} sats for {offer['days']} days of play on this node's published stems. The pass does not split stem royalties.")
+        print(f"Pass: {offer['price_sats']} sats for {offer['days']} days. A paid pass is split across stems published at that moment. Pubkey shares are sent when --pay-collaborators is set.")
+    share = public_url(args)
+    if share:
+        print(f"Buyer address: {share}")
+    else:
+        print("Buyer page is on this computer. Set --public-url after you put HTTPS in front of the node.")
+    held = held_collaborator_msat(db)
+    if held:
+        print(f"Held for collaborators: {format_amount(held)}. Those sats stay in this wallet until the keysends complete.")
     print(f"Operator fee: {fee} sats per sale, kept by {name} in this Lightning wallet.")
     print("GET /api/node · GET /api/status · GET /STATUS.txt · GET /INSTALL.txt · GET /api/network · GET /api/fees · POST /api/stems/{id}/invoice · GET /api/invoices/{payment_hash}")
     print("Paid downloads are bearer links. Keep this server private or put it behind HTTPS/TLS.")
@@ -1379,6 +1618,7 @@ def make_server(args: argparse.Namespace):
     if not 1 <= args.stream_chunk_seconds <= 60:
         raise SatsfyError("Stream chunk length must be 1–60 seconds.")
     subscription_offer(args)
+    public_url(args)
     if args.stream_chunk_price < 1:
         raise SatsfyError("Stream chunk price must be at least 1 sat.")
     if args.rate_limit < 1:
@@ -1448,7 +1688,7 @@ def make_server(args: argparse.Namespace):
                     fee = operator_fee_sats(args)
                     self.reply_json(200, {"software": "satsfy", "name": operator_name(args), "fee_sats": fee,
                                           "network": args.network or "bitcoin", "pay_collaborators": bool(getattr(args, "pay_collaborators", False)),
-                                          "subscription": subscription_offer(args)})
+                                          "subscription": subscription_offer(args), "public_url": public_url(args)})
                     return
                 if path == "/api/nostr":
                     self.reply_json(200, nostr_status())
@@ -1459,12 +1699,18 @@ def make_server(args: argparse.Namespace):
                 if path == "/api/fees":
                     with database(db_path) as db2:
                         hosted, relayed = fee_totals(db2)
-                    self.reply_json(200, {"hosting_msat": hosted, "relay_msat": relayed, "total_msat": hosted + relayed})
+                        held = held_collaborator_msat(db2)
+                    receivable = channel_receivable_msat(args)
+                    body = {"hosting_msat": hosted, "relay_msat": relayed, "total_msat": hosted + relayed,
+                            "held_msat": held, "public_url": public_url(args)}
+                    if receivable is not None:
+                        body["receivable_sats"] = receivable // 1000
+                    self.reply_json(200, body)
                     return
                 if path == "/api/network":
                     fee = operator_fee_sats(args)
                     with database(db_path) as db2:
-                        local_rows = db2.execute("SELECT id,name,price_sats,sha256,license,owner,maker,maker_detail FROM stems WHERE published=1 ORDER BY id").fetchall()
+                        local_rows = published_stem_views(db2, fee)
                         peers = db2.execute("SELECT id,base_url FROM peers ORDER BY id").fetchall()
                     peer_views = []
                     for peer in peers:
@@ -1478,22 +1724,23 @@ def make_server(args: argparse.Namespace):
                         except SatsfyError as exc:
                             view["error"] = str(exc)
                         peer_views.append(view)
-                    self.reply_json(200, {"node": {"name": operator_name(args), "fee_sats": fee, "subscription": subscription_offer(args)},
-                                          "stems": [public_stem(row, fee) for row in local_rows], "peers": peer_views})
+                    self.reply_json(200, {"node": {"name": operator_name(args), "fee_sats": fee, "subscription": subscription_offer(args), "public_url": public_url(args)},
+                                          "stems": local_rows, "peers": peer_views})
                     return
                 if path == "/api/stems":
                     fee = operator_fee_sats(args)
                     with database(db_path) as db2:
-                        stems = db2.execute("SELECT id,name,price_sats,sha256,license,owner,maker,maker_detail FROM stems WHERE published=1 ORDER BY id").fetchall()
-                    self.reply_json(200, {"stems": [public_stem(row, fee) for row in stems]})
+                        stems = published_stem_views(db2, fee)
+                    self.reply_json(200, {"stems": stems})
                     return
                 match = re.fullmatch(r"/api/stems/(\d+)", path)
                 if match:
+                    fee = operator_fee_sats(args)
                     with database(db_path) as db2:
-                        stem = db2.execute("SELECT id,name,price_sats,sha256,license,owner,maker,maker_detail FROM stems WHERE id=? AND published=1", (int(match.group(1)),)).fetchone()
-                    if not stem:
+                        stems = [row for row in published_stem_views(db2, fee) if int(row["id"]) == int(match.group(1))]
+                    if not stems:
                         self.reply_json(404, {"error": "Stem not found."}); return
-                    self.reply_json(200, public_stem(stem, operator_fee_sats(args))); return
+                    self.reply_json(200, stems[0]); return
                 if path == "/api/streams/status":
                     with database(db_path) as db2:
                         stream, _token = authorize_stream(db2, self.headers.get("Authorization", ""))
@@ -1912,13 +2159,23 @@ def command_invoices(_args: argparse.Namespace, db: sqlite3.Connection) -> None:
 
 def command_credits(_args: argparse.Namespace, db: sqlite3.Connection) -> None:
     rows = db.execute("SELECT recipient,destination,SUM(amount_msat) amount FROM royalty_credits GROUP BY recipient,destination ORDER BY recipient").fetchall()
-    if not rows:
+    passed = db.execute("SELECT recipient,destination,SUM(amount_msat) amount FROM pass_credits GROUP BY recipient,destination ORDER BY recipient").fetchall()
+    if not rows and not passed:
         print("No confirmed payments or royalty credits yet.")
         return
-    print("Confirmed royalty credits. Pubkey destinations are keyed only when --pay-collaborators is set:")
-    for r in rows:
-        dest = r['destination'] or "destination not configured"
-        print(f"  {r['recipient']:<24} {format_amount(r['amount']):>14}  {dest}")
+    if rows:
+        print("Confirmed royalty credits. Pubkey destinations are keyed only when --pay-collaborators is set:")
+        for r in rows:
+            dest = r['destination'] or "destination not configured"
+            print(f"  {r['recipient']:<24} {format_amount(r['amount']):>14}  {dest}")
+    if passed:
+        print("Pass credits, split by the published catalog at the moment the pass was paid:")
+        for r in passed:
+            dest = r['destination'] or "destination not configured"
+            print(f"  {r['recipient']:<24} {format_amount(r['amount']):>14}  {dest}")
+    held = held_collaborator_msat(db)
+    outside = " A payment sent with lightning-cli is outside this check." if held else ""
+    print(f"Held for collaborators: {format_amount(held)}. A failed keysend stays in this wallet until it completes.{outside}")
 
 
 def command_preview(args: argparse.Namespace, db: sqlite3.Connection) -> None:
@@ -1945,6 +2202,52 @@ def command_play(args: argparse.Namespace, db: sqlite3.Connection) -> None:
         subprocess.run(cmd, check=True)
     except subprocess.CalledProcessError as e:
         raise SatsfyError(f"Audio player exited with status {e.returncode}.") from e
+
+
+def command_claim(args: argparse.Namespace, db: sqlite3.Connection) -> None:
+    """Ask NAK to sign this file's SHA-256. Satsfy stores the event and does not sign it."""
+    stem = get_stem(db, args.id)
+    source = Path(stem["path"])
+    if not source.is_file():
+        raise SatsfyError("The source file is no longer available.")
+    current = digest_file(source)
+    if not hmac.compare_digest(current, stem["sha256"]):
+        raise SatsfyError("The source file has changed since it was cataloged.")
+    nak = shutil.which(args.nak) or (args.nak if Path(args.nak).is_file() else "")
+    if not nak:
+        raise SatsfyError("Install NAK to sign the file hash. Satsfy does not sign by itself.")
+    if not os.environ.get("NOSTR_SECRET_KEY"):
+        raise SatsfyError("Set NOSTR_SECRET_KEY for NAK. Satsfy does not store that key.")
+    content = f"satsfy-claim\n{stem['sha256']}\n"
+    try:
+        signed = subprocess.run([nak, "event", "-k", "1", "-c", content], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SatsfyError(f"NAK could not sign the claim: {exc}") from exc
+    if signed.returncode:
+        detail = (signed.stderr or signed.stdout).strip()
+        raise SatsfyError(f"NAK did not sign the claim: {detail[:300]}")
+    try:
+        event = json.loads(signed.stdout)
+    except json.JSONDecodeError as exc:
+        raise SatsfyError("NAK did not return a signed event.") from exc
+    pubkey = str(event.get("pubkey") or "")
+    if event.get("content") != content or not re.fullmatch(r"[0-9a-fA-F]{64}", pubkey):
+        raise SatsfyError("NAK returned an event that does not claim this file hash.")
+    try:
+        verified = subprocess.run([nak, "verify"], input=json.dumps(event), text=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SatsfyError(f"NAK could not check the claim: {exc}") from exc
+    if verified.returncode:
+        raise SatsfyError("NAK did not accept the claim signature.")
+    with db:
+        db.execute(
+            "INSERT INTO claims(stem_id,sha256,pubkey,event_json,created_at) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(stem_id) DO UPDATE SET sha256=excluded.sha256, pubkey=excluded.pubkey, event_json=excluded.event_json, created_at=excluded.created_at",
+            (stem["id"], stem["sha256"], pubkey.lower(), json.dumps(event), now()),
+        )
+    print(f"Claim recorded for stem #{stem['id']} ({stem['name']}).")
+    print(f"Key {pubkey.lower()} signed SHA-256 {stem['sha256']}.")
+    print("This is a claim by that key. It is not a copyright judgment, and it does not remove a copy from another node.")
 
 
 def command_provenance_note(args: argparse.Namespace, db: sqlite3.Connection) -> None:
@@ -2479,6 +2782,10 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument("id", type=int); play.add_argument("--player"); play.set_defaults(func=command_play)
     prov = sub.add_parser("inscription-note", help="Record a user-supplied inscription transaction reference")
     prov.add_argument("id", type=int); prov.add_argument("txid"); prov.set_defaults(func=command_provenance_note)
+    claim = sub.add_parser("claim", help="Sign a stem's SHA-256 with NAK. The signature is a claim by that key.")
+    claim.add_argument("id", type=int)
+    claim.add_argument("--nak", default="nak")
+    claim.set_defaults(func=command_claim)
     inscribe = sub.add_parser("inscribe", help="Ask ord to inscribe a stem and record only the reveal it prints")
     inscribe.add_argument("id", type=int)
     inscribe.add_argument("--commit", action="store_true", help="Spend bitcoin. Required, because an inscription cannot be undone.")
@@ -2544,6 +2851,7 @@ def build_parser() -> argparse.ArgumentParser:
         target.add_argument("--stream-chunk-seconds", type=int, default=10); target.add_argument("--stream-chunk-price", type=int, default=10)
         target.add_argument("--subscription-sats", type=int, default=0, help="Price of a play pass for this node's published stems. 0 turns the pass off.")
         target.add_argument("--subscription-days", type=int, default=30, help="How many days a paid pass lasts, from 1 to 365.")
+        target.add_argument("--public-url", default="", help="HTTPS address buyers open after a proxy is in front. Does not change the bind address.")
         target.add_argument("--rate-limit", type=int, default=12, help="Maximum invoice requests per client IP per minute")
         target.add_argument("--access-log", action="store_true"); target.set_defaults(func=command_serve)
 

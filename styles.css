@@ -114,6 +114,28 @@ body.player-open{padding-bottom:84px}
   .player-audio{width:100%}
   body.player-open:has(#player-audio:not([hidden])){padding-bottom:calc(220px + env(safe-area-inset-bottom))}
 }
+.view-switch{display:inline-flex;gap:4px;padding:3px;border:1px solid #2c322c;border-radius:8px;background:#171a17}
+.view-switch button{min-height:32px;padding:6px 10px;border:0;border-radius:6px;background:transparent;color:#9aa294;font:600 13px var(--sans)}
+.view-switch button[aria-pressed="true"]{background:#232a22;color:var(--lime)}
+html.view-listen #page-sessions,
+html.view-listen #page-about,
+html.view-listen #page-status,
+html.view-listen #install,
+html.view-listen .bottom-callout,
+html.view-listen .main-nav,
+html.view-listen .tabbar,
+html.view-listen .profile-button{display:none !important}
+.topbar{height:auto;min-height:74px;flex-wrap:wrap;row-gap:8px;padding:8px 0}
+@media(max-width:720px){
+  .topbar{height:auto;min-height:60px;flex-wrap:wrap;padding:8px 0 10px}
+  .view-switch{flex:1 0 100%}
+  .view-switch button{flex:1;min-height:44px;font-size:15px}
+  html.view-listen body{padding-bottom:16px}
+  html.view-listen .player-bar{bottom:0}
+  html.view-listen body.player-open{padding-bottom:calc(150px + env(safe-area-inset-bottom))}
+  html.view-listen body.player-open:has(#player-audio:not([hidden])){padding-bottom:calc(190px + env(safe-area-inset-bottom))}
+  html.view-listen .toast{bottom:22px}
+}
 @media(max-width:850px) and (min-width:721px){
   .main-nav{gap:16px}
 }

@@ -159,6 +159,10 @@ class BuyerApiTests(unittest.TestCase):
         self.assertIn(b"You keep the files and the wallet.", raw)
         self.assertIn(b"The sats go to this node's wallet.", raw)
         self.assertIn(b"GET A PASS", raw)
+        self.assertIn(b'id="view-switch"', raw)
+        self.assertIn(b">Listen<", raw)
+        self.assertIn(b"Run this node", raw)
+        self.assertIn(b"Sign the file hash.", raw)
         self.assertIn(b"Include AI songs", raw)
         self.assertIn(b"Give this line to your AI.", raw)
         self.assertIn(b"https://raw.githubusercontent.com/fibonaughti/Satsfy/main/INSTALL.txt", raw)
@@ -936,6 +940,7 @@ class SubscriptionTests(unittest.TestCase):
         status, node, _raw = self.request("GET", "/api/node")
         self.assertEqual(status, 200)
         self.assertEqual(node["subscription"], {"offered": True, "price_sats": 1000, "days": 30})
+        self.assertEqual(node["public_url"], "")
         status, network, _raw = self.request("GET", "/api/network")
         self.assertEqual(network["node"]["subscription"]["offered"], True)
         status, invoice, _raw = self.request("POST", "/api/subscribe", b"")
@@ -974,7 +979,9 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(status, 403, denied)
         code, credits = run("--db", str(self.db), "credits")
         self.assertEqual(code, 0, credits)
-        self.assertIn("No confirmed payments", credits)
+        self.assertIn("Producer", credits)
+        self.assertIn("300 sats", credits)
+        self.assertIn("Held for collaborators: 0 sats", credits)
         code, listed = run("--db", str(self.db), "invoices")
         self.assertEqual(code, 0, listed)
         self.assertIn("No Lightning invoices", listed)
@@ -985,6 +992,273 @@ class SubscriptionTests(unittest.TestCase):
         self.assertNotIn("token", ended)
         status, stale, _raw = self.request("GET", f"/api/passes/play/1/{token}")
         self.assertEqual(status, 403, stale)
+
+
+class MoneyTests(unittest.TestCase):
+    def test_public_url_accepts_https_and_loopback_only(self) -> None:
+        self.assertEqual(satsfy.public_url(type("A", (), {"public_url": ""})()), "")
+        self.assertEqual(satsfy.public_url(type("A", (), {"public_url": "https://mira.example/shop/"})()), "https://mira.example/shop")
+        self.assertEqual(satsfy.public_url(type("A", (), {"public_url": "http://127.0.0.1:8000"})()), "http://127.0.0.1:8000")
+        for bad in ("http://evil.example", "https://user:pw@mira.example", "https://mira.example/shop?x=1"):
+            with self.assertRaises(satsfy.SatsfyError):
+                satsfy.public_url(type("A", (), {"public_url": bad})())
+
+    def test_invoice_refuses_when_the_channel_cannot_receive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "chop.wav"
+            write_wav(audio)
+            db, rpc = root / "satsfy.sqlite3", root / "lightning.json"
+            code, output = run("--db", str(db), "add", str(audio), "--name", "Vocal chop", "--price", "200", "--owner", "Mira", "--splits", "Mira=100", "--publish")
+            self.assertEqual(code, 0, output)
+            rpc.write_text(json.dumps({"channels": [{"receivable_msat": 1000}], "invoices": []}), encoding="utf-8")
+            code, output = run("--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc), "--network", "regtest", "invoice", "1")
+            self.assertEqual(code, 2, output)
+            self.assertIn("can receive 1 sats", output)
+            self.assertIn("needs 200 sats", output)
+            args = satsfy.build_parser().parse_args([
+                "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+                "--network", "regtest", "node", "--port", "0",
+            ])
+            httpd = satsfy.make_server(args)
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                req = urllib.request.Request(base + "/api/stems/1/invoice", data=b"", method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(req, timeout=30)
+                self.assertEqual(caught.exception.code, 503)
+                self.assertIn("can receive 1 sats", caught.exception.read().decode())
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=3)
+                httpd.server_close()
+            rpc.write_text(json.dumps({"channels": [], "invoices": []}), encoding="utf-8")
+            code, output = run("--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc), "--network", "regtest", "invoice", "1")
+            self.assertEqual(code, 0, output)
+
+    def test_failed_keysend_holds_nia_share_and_still_releases_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "chop.wav"
+            write_wav(audio)
+            nia = "02" + ("ab" * 32)
+            db, rpc = root / "satsfy.sqlite3", root / "lightning.json"
+            code, output = run(
+                "--db", str(db), "add", str(audio), "--name", "Vocal chop", "--price", "5000", "--owner", "Mira",
+                "--splits", f"Mira=70,Nia=30@{nia}", "--publish",
+            )
+            self.assertEqual(code, 0, output)
+            args = satsfy.build_parser().parse_args([
+                "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+                "--network", "regtest", "--operator-fee", "50", "--operator-name", "Mira",
+                "--pay-collaborators", "node", "--port", "0",
+            ])
+            httpd = satsfy.make_server(args)
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                req = urllib.request.Request(base + "/api/stems/1/invoice", data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    invoice = json.loads(response.read().decode())
+                self.assertEqual(invoice["amount_sats"], 5050)
+                self.assertEqual(satsfy.bolt11_amount_msat(invoice["bolt11"]), 5_050_000)
+                state = json.loads(rpc.read_text(encoding="utf-8"))
+                state["fail_keysend"] = True
+                state["invoices"][0]["status"] = "paid"
+                state["invoices"][0]["amount_received_msat"] = 5_050_000
+                state["invoices"][0]["paid_at"] = int(time.time())
+                rpc.write_text(json.dumps(state), encoding="utf-8")
+                req = urllib.request.Request(base + invoice["status_url"])
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    paid = json.loads(response.read().decode())
+                self.assertEqual(paid["status"], "paid")
+                req = urllib.request.Request(base + paid["download_url"])
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    downloaded = response.read()
+                self.assertEqual(downloaded, audio.read_bytes())
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=3)
+                httpd.server_close()
+            code, credits = run("--db", str(db), "credits")
+            self.assertEqual(code, 0, credits)
+            self.assertIn("3500 sats", credits)
+            self.assertIn("1500 sats", credits)
+            self.assertIn("50 sats", credits)
+            self.assertIn("Held for collaborators: 1500 sats", credits)
+            self.assertIn("lightning-cli", credits)
+            state = json.loads(rpc.read_text(encoding="utf-8"))
+            self.assertFalse(any(row.get("kind") == "keysend" and row.get("status") == "complete" for row in state.get("pays", [])))
+            state.pop("funds", None)
+            rpc.write_text(json.dumps(state), encoding="utf-8")
+            with satsfy.database(db) as conn:
+                with self.assertRaises(satsfy.SatsfyError) as caught:
+                    satsfy.refuse_if_spends_hold(conn, args, 1000)
+            self.assertIn("holding", str(caught.exception))
+            state["funds"] = {"channels": [{"spendable_msat": 5_050_000}], "outputs": []}
+            rpc.write_text(json.dumps(state), encoding="utf-8")
+            with satsfy.database(db) as conn:
+                with self.assertRaises(satsfy.SatsfyError):
+                    satsfy.refuse_if_spends_hold(conn, args, 4_000_000)
+                satsfy.refuse_if_spends_hold(conn, args, 1000)
+            state["fail_keysend"] = False
+            rpc.write_text(json.dumps(state), encoding="utf-8")
+            code, output = run(
+                "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+                "--network", "regtest", "--pay-collaborators", "sync",
+            )
+            self.assertEqual(code, 0, output)
+            code, credits = run("--db", str(db), "credits")
+            self.assertIn("Held for collaborators: 0 sats", credits)
+            pays = [row for row in json.loads(rpc.read_text(encoding="utf-8"))["pays"] if row.get("kind") == "keysend" and row.get("status") == "complete"]
+            self.assertEqual(len(pays), 1)
+            self.assertEqual(pays[0]["destination"], nia)
+            self.assertEqual(pays[0]["amount_msat"], 1_500_000)
+
+    def test_a_name_without_a_payout_is_not_held(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "chop.wav"
+            write_wav(audio)
+            nia = "02" + ("cd" * 32)
+            db, rpc = root / "satsfy.sqlite3", root / "lightning.json"
+            code, output = run(
+                "--db", str(db), "add", str(audio), "--price", "5000", "--owner", "Mira",
+                "--splits", f"Mira=70,Nia=30@{nia}", "--publish",
+            )
+            self.assertEqual(code, 0, output)
+            code, output = run("--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc), "--network", "regtest", "invoice", "1")
+            self.assertEqual(code, 0, output)
+            state = json.loads(rpc.read_text(encoding="utf-8"))
+            state["invoices"][0]["status"] = "paid"
+            state["invoices"][0]["amount_received_msat"] = 5_000_000
+            state["invoices"][0]["paid_at"] = int(time.time())
+            rpc.write_text(json.dumps(state), encoding="utf-8")
+            code, output = run("--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc), "--network", "regtest", "sync")
+            self.assertEqual(code, 0, output)
+            code, credits = run("--db", str(db), "credits")
+            self.assertIn("1500 sats", credits)
+            self.assertIn("Held for collaborators: 0 sats", credits)
+
+    def test_pass_keysends_a_pubkey_share_and_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "chop.wav"
+            write_wav(audio)
+            nia = "02" + ("cd" * 32)
+            db, rpc = root / "satsfy.sqlite3", root / "lightning.json"
+            code, output = run(
+                "--db", str(db), "add", str(audio), "--name", "Vocal chop", "--price", "5000", "--owner", "Mira",
+                "--splits", f"Mira=70,Nia=30@{nia}", "--publish",
+            )
+            self.assertEqual(code, 0, output)
+            hidden = root / "private.wav"
+            write_wav(hidden)
+            code, output = run("--db", str(db), "add", str(hidden), "--name", "Private take", "--price", "50", "--owner", "Mira")
+            self.assertEqual(code, 0, output)
+            args = satsfy.build_parser().parse_args([
+                "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+                "--network", "regtest", "--operator-fee", "50", "--pay-collaborators",
+                "serve", "--port", "0", "--subscription-sats", "1000", "--subscription-days", "30",
+            ])
+            with satsfy.database(db) as conn:
+                created = satsfy.create_pass_invoice(conn, args)
+            self.assertEqual(created["amount_sats"], 1000)
+            self.assertEqual(satsfy.bolt11_amount_msat(created["bolt11"]), 1_000_000)
+            state = json.loads(rpc.read_text(encoding="utf-8"))
+            state["fail_keysend"] = True
+            matched = [row for row in state["invoices"] if row["payment_hash"] == created["payment_hash"]]
+            matched[0]["status"] = "paid"
+            matched[0]["amount_received_msat"] = 1_000_000
+            matched[0]["paid_at"] = int(time.time())
+            rpc.write_text(json.dumps(state), encoding="utf-8")
+            with satsfy.database(db) as conn:
+                local = conn.execute("SELECT * FROM passes WHERE payment_hash=?", (created["payment_hash"],)).fetchone()
+                paid = satsfy.settle_pass(conn, args, local)
+            self.assertEqual(paid["status"], "paid")
+            self.assertGreaterEqual(len(paid["token"]), 32)
+            code, credits = run("--db", str(db), "credits")
+            self.assertIn("300 sats", credits)
+            self.assertIn("Held for collaborators: 300 sats", credits)
+            self.assertNotIn("Private", credits)
+            later = root / "later.wav"
+            write_wav(later)
+            code, output = run("--db", str(db), "add", str(later), "--name", "Later stem", "--price", "9000", "--owner", "Mira", "--publish")
+            self.assertEqual(code, 0, output)
+            state = json.loads(rpc.read_text(encoding="utf-8"))
+            state["fail_keysend"] = False
+            rpc.write_text(json.dumps(state), encoding="utf-8")
+            with satsfy.database(db) as conn:
+                local = conn.execute("SELECT * FROM passes WHERE payment_hash=?", (created["payment_hash"],)).fetchone()
+                satsfy.settle_pass(conn, args, local)
+                stems = {int(row["stem_id"]) for row in conn.execute("SELECT stem_id FROM pass_credits")}
+            self.assertEqual(stems, {1})
+            pays = [row for row in json.loads(rpc.read_text(encoding="utf-8"))["pays"] if row.get("kind") == "keysend" and row.get("status") == "complete"]
+            self.assertEqual([(row["destination"], row["amount_msat"]) for row in pays], [(nia, 300_000)])
+            code, credits = run("--db", str(db), "credits")
+            self.assertIn("Held for collaborators: 0 sats", credits)
+
+    def test_claim_records_a_nak_signature_over_the_file_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "chop.wav"
+            write_wav(audio)
+            db = root / "satsfy.sqlite3"
+            code, output = run("--db", str(db), "add", str(audio), "--name", "Vocal chop", "--price", "5000", "--owner", "Mira", "--publish")
+            self.assertEqual(code, 0, output)
+            digest = satsfy.digest_file(audio)
+            nak = root / "nak"
+            nak.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:1] == ['verify']:\n"
+                "    event = json.loads(sys.stdin.read() or '{}')\n"
+                "    ok = str(event.get('content') or '').startswith('satsfy-claim\\n')\n"
+                "    raise SystemExit(0 if ok else 1)\n"
+                "if 'event' in args:\n"
+                "    content = args[args.index('-c') + 1]\n"
+                "    json.dump({'kind': 1, 'content': content, 'pubkey': 'ab' * 32, 'sig': 'cd' * 64, 'id': 'ef' * 32, 'created_at': 1, 'tags': []}, sys.stdout)\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+            nak.chmod(0o755)
+            saved = os.environ.get("NOSTR_SECRET_KEY")
+            os.environ.pop("NOSTR_SECRET_KEY", None)
+            try:
+                code, output = run("--db", str(db), "claim", "1", "--nak", str(nak))
+                self.assertEqual(code, 2, output)
+                self.assertIn("NOSTR_SECRET_KEY", output)
+                secret = "nsec-test-do-not-print"
+                os.environ["NOSTR_SECRET_KEY"] = secret
+                code, output = run("--db", str(db), "claim", "1", "--nak", str(nak))
+                self.assertEqual(code, 0, output)
+                self.assertNotIn(secret, output)
+                self.assertIn("not a copyright judgment", output)
+                self.assertIn(digest, output)
+                with satsfy.database(db) as conn:
+                    views = satsfy.published_stem_views(conn, 0)
+                    event = json.loads(conn.execute("SELECT event_json FROM claims WHERE stem_id=1").fetchone()["event_json"])
+                self.assertEqual(views[0]["claim_pubkey"], "ab" * 32)
+                self.assertEqual(event["content"], f"satsfy-claim\n{digest}\n")
+                with satsfy.database(db) as conn:
+                    with conn:
+                        conn.execute("UPDATE claims SET sha256=? WHERE stem_id=1", ("00" * 32,))
+                    views = satsfy.published_stem_views(conn, 0)
+                self.assertEqual(views[0]["claim_pubkey"], "")
+                audio.write_bytes(audio.read_bytes() + b"x")
+                code, output = run("--db", str(db), "claim", "1", "--nak", str(nak))
+                self.assertEqual(code, 2, output)
+                self.assertIn("changed", output)
+            finally:
+                if saved is None:
+                    os.environ.pop("NOSTR_SECRET_KEY", None)
+                else:
+                    os.environ["NOSTR_SECRET_KEY"] = saved
 
 
 if __name__ == "__main__":

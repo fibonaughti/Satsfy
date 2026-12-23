@@ -4,7 +4,7 @@ Repository: https://github.com/fibonaughti/Satsfy
 License: MIT. Copyright 2026 Fibonaughti.
 
 WHAT IT IS
-Satsfy is a local stem catalog. The person keeps the audio files and the Lightning wallet. A buyer pays that wallet. Satsfy records the split, and the node can send a collaborator's share on from those same sats when the destination is a pubkey. Satsfy holds no account in the middle. A paid invoice releases a short-lived download. The buyer page can also play a preview one chunk at a time, or play this node's published stems for a set number of days when a pass is turned on. A pass stays in the node's wallet.
+Satsfy is a local stem catalog. The person keeps the audio files and the Lightning wallet. A buyer pays that wallet. Satsfy records the split, and the node can send a collaborator's share on from those same sats when the destination is a pubkey. Satsfy holds no account in the middle. A paid invoice releases a short-lived download. The buyer page can also play a preview one chunk at a time, or play this node's published stems for a set number of days when a pass is turned on. A paid pass is split across the stems published at that moment. A pubkey share can be sent from that invoice. The artist's share stays in the wallet.
 
 The program is one Python file from the standard library, plus a static buyer page. Hashes in Satsfy are SHA-256. Invoice signatures stay in Core Lightning. Nostr signatures stay in NAK. Both of those tools use secp256k1. Do not add another hash or another curve.
 
@@ -42,9 +42,9 @@ Do not ask where to put the checkout. Put it in a folder named satsfy in the hom
    It listens at http://127.0.0.1:8000. Open that page. With no stems yet, say so. The page is the player for this computer. Then ask the first question.
 5. If they have a stem, ask for the file path, the price in sats, and the owner name. Then run:
    python3 satsfy.py add PATH --price SATS --owner "NAME" --publish
-   Optional: --maker human, --maker ai, or --maker hybrid. If they omit it, a generator name in the file such as Suno, Udio, or MusicGen marks the stem AI. No name stays unstated. An unstated stem is not proof a person played it.
-6. Reload http://127.0.0.1:8000. Show them the stem, Include AI songs, Pay to play, and Get stem.
-7. Explain Lightning in one paragraph. Pay to play, Get stem, and a pass each need a Core Lightning invoice. A pass is off until they set --subscription-sats and --subscription-days on serve or node. The pass plays this node's published stems until it ends. The sats stay in this node's wallet. A pass does not pay stem collaborators and does not include other nodes.
+   Optional: --maker human, --maker ai, or --maker hybrid. If they omit it, a generator name in the file such as Suno, Udio, or MusicGen marks the stem AI. No name stays unstated. An unstated stem is not proof a person played it. Turning off Include AI songs lists only songs marked human.
+6. Reload http://127.0.0.1:8000. The page opens in Listen: the catalog, Pay to play, Get stem, and a pass when one is offered. Run this node shows the install line, the terminal, the hash, and the session form. Show them the stem and Include AI songs.
+7. Explain Lightning in one paragraph. Pay to play, Get stem, and a pass each need a Core Lightning invoice. A pass is off until they set --subscription-sats and --subscription-days on serve or node. A paid pass splits across stems published at that moment. With --pay-collaborators, a pubkey share is sent from that invoice. A failed keysend stays held in the wallet, and satsfy credits prints the held amount. A relay payment or refund that would spend that hold is refused. A lightning-cli payment is outside that check. The page stays on loopback until they put HTTPS in front and set --public-url. If the node reports channels and cannot receive the invoice, it refuses to create one.
 8. Ask if they want real invoices now. If they say yes, follow the README section "First regtest node". Prefer regtest or signet. Keep RPC on loopback. Do not start mainnet.
 9. Point them at STATUS.txt in the checkout and at GET /api/status once the server is up. Say the tests use a fake lightning-cli and are not an independent audit.
 
@@ -59,7 +59,9 @@ Offer the scan in the first question. Run it only after the person says yes. The
    - A hash other than SHA-256, or a signature scheme other than secp256k1 through Core Lightning or NAK.
    - A paid amount is accepted without checking it against the invoice.
    - A bearer token is stored as anything other than its SHA-256.
-   - A collaborator pubkey share is marked paid when the keysend did not complete, or a pass payment is split to collaborators.
+   - A collaborator pubkey share is marked paid when the keysend did not complete, or the held amount leaves that share out.
+   - A paid pass does not record each pubkey collaborator's share of the stems published at that moment.
+   - A song with no maker name is listed as human, or stays listed when Include AI songs is off.
 3. For each fault, name the file and the change you suggest. If a check is clean, say so.
 4. Say this in the summary: the tests and this scan are not an independent audit, and STATUS.txt has no separate signature.
 5. Stop. Wait for the person to ask before you change code or open a pull request.

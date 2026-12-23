@@ -16,7 +16,7 @@ Satsfy is a local-first stem catalog and a small buyer API. You keep the audio f
 
 ## The artist keeps the wallet
 
-The files stay on your machine. The sats are paid to your Lightning wallet. Satsfy records who is owed what. With `--pay-collaborators`, your node sends a collaborator's share on from that same wallet when their destination is a pubkey. A name with no pubkey stays a note in your ledger. Your fee stays in your wallet. A pass stays in your wallet too.
+The files stay on your machine. The sats are paid to your Lightning wallet. Satsfy records who is owed what. With `--pay-collaborators`, your node sends a collaborator's share on from that same wallet when their destination is a pubkey. A name with no pubkey stays a note in your ledger. Your fee stays in your wallet. On a pass, your share stays in your wallet and a pubkey collaborator is paid from that same invoice.
 
 The art and the payment sit with the artist who runs the node. Satsfy holds no account in the middle.
 
@@ -28,13 +28,17 @@ The app is one Python file from the standard library, plus a static buyer page s
 
 ## Buyer page
 
-The page from `satsfy serve` is the player for that node.
+The page from `satsfy serve` is the player for that node. It opens in Listen: the catalog, Pay to play, Get stem, and a pass when this node offers one. Run this node shows the install line, the terminal, the status hash, and the session form.
 
 Pay to play is one Lightning invoice for the next preview chunk. Get stem is a second invoice for the whole file.
 
-A pass is off unless you set a price. `--subscription-sats` and `--subscription-days` on `serve` or `node` offer one invoice for that many days of play on this node's published stems. The sats stay in this node's wallet. A pass does not pay stem collaborators, and it does not include stems from other nodes. Set the price to `0` to leave it off.
+A pass is off unless you set a price. `--subscription-sats` and `--subscription-days` on `serve` or `node` offer one invoice for that many days of play on this node's published stems. The payment is split across the stems published at that moment, by price, and then by each stem's royalty plan. With `--pay-collaborators`, a pubkey share is sent from that same invoice. A share with no pubkey stays a note. Stems added later are not in that split, and stems on other nodes are not included. Set the price to `0` to leave the pass off.
 
-Mark a stem with `--maker human`, `--maker ai`, or `--maker hybrid`. If you leave it out, a generator name stored in the file, such as Suno, Udio, or MusicGen, marks the stem AI. No name stays unstated. An unstated stem is not a claim that a person played it. Search starts with Include AI songs turned on. Turn it off to hide stems marked AI or hybrid. Unstated stems stay in the list.
+Mark a stem with `--maker human`, `--maker ai`, or `--maker hybrid`. If you leave it out, a generator name stored in the file, such as Suno, Udio, or MusicGen, marks the stem AI. No name stays unstated. An unstated stem is not a claim that a person played it. Search starts with Include AI songs turned on. Turn it off and only songs marked human stay listed.
+
+`satsfy claim STEM_ID` asks NAK to sign that file's SHA-256. The buyer page shows the key prefix. The signature is a claim by that key. It does not judge copyright, and it does not remove a copy from another node.
+
+A failed collaborator keysend stays held in this wallet. `satsfy credits` prints the held amount. A later relay payment or refund is refused when it would spend that hold. A payment you send with lightning-cli directly is outside this check. The page listens on loopback until you put HTTPS in front of it and set `--public-url`. Before an invoice is created, a node that reports channels and cannot receive the amount refuses the invoice.
 
 ## Requirements
 
@@ -177,9 +181,9 @@ curl -X POST http://127.0.0.1:8000/api/stems/1/invoice
 # Fetch the returned download_url before its expiry.
 ```
 
-The buyer page is the public player. Pick a stem, press pay to play for the next chunk, or get the whole file with a second invoice. There is no account. Search can hide songs marked AI or hybrid. A stem with no maker name stays in the list.
+The buyer page is the public player. Pick a stem, press pay to play for the next chunk, or get the whole file with a second invoice. There is no account. Turn Include AI songs off and only songs marked human stay listed. A stem with no maker name is hidden in that view.
 
-A node can offer a pass with `--subscription-sats` and `--subscription-days` on `serve` or `node`. The buyer pays one Lightning invoice and can play that node's published stems until the pass ends. The payment stays in the node's Lightning wallet. It does not split sats to stem collaborators, it does not include stems from other nodes, and it does not replace buying a stem. Set the price to 0 to leave the pass off. The buyer page stores the pass token in the browser. The play URL carries that token, so keep it private. A browser can save what it plays.
+A node can offer a pass with `--subscription-sats` and `--subscription-days` on `serve` or `node`. The buyer pays one Lightning invoice and can play that node's published stems until the pass ends. The payment is split across the stems published at that moment, by price, and then by each stem's royalty plan. With `--pay-collaborators`, a pubkey share is sent from that same invoice. A share with no pubkey stays a note. Stems added later are not in that split, and stems on other nodes are not included. The pass does not replace buying a stem. Set the price to 0 to leave the pass off. The buyer page stores the pass token in the browser. The play URL carries that token, so keep it private. A browser can save what it plays.
 
 For value-for-value previews, the service uses a sequence of ordinary Lightning invoices, one per chunk. This is separate from hold-invoice drip streaming: each chunk is released only after its own invoice is reported paid by Core Lightning. Configure chunk length and price when starting the API:
 
@@ -312,9 +316,9 @@ Working in this version:
 - Keysend of a collaborator credit when the destination is a compressed pubkey and `--pay-collaborators` is set
 - Relayed sales, including a hold and one full refund when the origin is not paid
 - A public player: pick a stem, pay one Lightning invoice per preview chunk, and pay another for the full file
-- An optional pass: one Lightning invoice plays this node's published stems until the pass ends. Price 0 leaves it off. The payment stays in this wallet and does not split stem royalties
-- Maker labels from an artist statement or a generator name stored in the file. No name stays unstated
-- Search can hide songs marked AI or hybrid. Songs with no maker name stay listed
+- An optional pass: one Lightning invoice plays this node's published stems until the pass ends. Price 0 leaves it off. The payment is split across stems published at that moment. With `--pay-collaborators`, a pubkey share is sent from that invoice
+- Maker labels from an artist statement or a generator name stored in the file. No name stays unstated. Turning Include AI songs off lists only songs marked human
+- `satsfy claim` asks NAK to sign a stem's SHA-256. The buyer page shows that key. The claim does not remove a copy from another node
 - Nostr relay status through NAK, plus `STATUS.txt` and `GET /api/status`
 - Optional NAK release notes, `zap-verify`, `ord` inscription with `--commit`, MusicGen variations, and token-gated session requests
 - An install line for a coding agent. The agent follows `INSTALL.txt`, stays on loopback, and asks before Lightning
@@ -322,7 +326,7 @@ Working in this version:
 Not in this version:
 
 - Hold-invoice drip streaming. Each preview chunk is its own invoice.
-- A pass that covers other nodes or pays stem collaborators
+- A pass that includes stems on other nodes, or stems published after the pass was paid
 - Payouts to a destination that is not a compressed pubkey
 - LND, LNbits, Taproot Assets, ZK proofs, and Nostr direct messages
 - A check that an inscription is in a block

@@ -143,6 +143,12 @@ def main() -> int:
         save(path, state)
         json.dump({"status": "complete", "amount_msat": found["amount_msat"]}, sys.stdout)
         return 0
+    if method == "listfunds":
+        json.dump(state.get("funds") or {"channels": [], "outputs": []}, sys.stdout)
+        return 0
+    if method == "listpeerchannels":
+        json.dump({"channels": state.get("channels") or []}, sys.stdout)
+        return 0
     if method == "keysend":
         destination = values["destination"]
         amount = parse_amount(values["amount_msat"])
