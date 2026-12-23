@@ -6,7 +6,7 @@ License: MIT. Copyright 2026 Fibonaughti.
 WHAT IT IS
 Satsfy is a local stem catalog. The person keeps the audio files and the Lightning wallet. A buyer pays that wallet. Satsfy records the split, and the node can send a collaborator's share on from those same sats when the destination is a pubkey. Satsfy holds no account in the middle. A paid invoice releases a short-lived download. The buyer page can also play a preview one chunk at a time, or play this node's published stems for a set number of days when a pass is turned on. A paid pass is split across the stems published at that moment. A pubkey share can be sent from that invoice. The artist's share stays in the wallet.
 
-The program is one Python file from the standard library, plus a static buyer page. Hashes in Satsfy are SHA-256. Invoice signatures stay in Core Lightning. Nostr signatures stay in NAK. Both of those tools use secp256k1. Do not add another hash or another curve.
+The program is Python modules from the standard library, plus a static buyer page. Run `python3 satsfy.py`. `catalog.py` is the SQLite catalog. `lightning.py` talks to Core Lightning. `server.py` is the buyer API. `cli.py` is the command line. Hashes in Satsfy are SHA-256. Invoice signatures stay in Core Lightning. Nostr signatures stay in NAK. Both of those tools use secp256k1. Do not add another hash or another curve.
 
 TWO LEVELS
 1. Listen and catalog. Python is enough. No Bitcoin download.
@@ -53,12 +53,14 @@ Offer the scan in the first question. Run it only after the person says yes. The
 
 1. From the checkout, run: python3 -m unittest discover -s tests
    Report how many tests passed or the first failure.
-2. Read satsfy.py, frontend.js, index.html, and this file. Suggest an upgrade when you find any of these:
+2. Read satsfy.py, catalog.py, lightning.py, server.py, cli.py, frontend.js, index.html, and this file. Suggest an upgrade when you find any of these:
    - The HTTP server, bitcoind RPC, or Core Lightning RPC listens beyond 127.0.0.1, localhost, or ::1.
    - A secret, RPC password, wallet seed, or Nostr key is printed, committed, or stored in the checkout.
    - A hash other than SHA-256, or a signature scheme other than secp256k1 through Core Lightning or NAK.
    - A paid amount is accepted without checking it against the invoice.
    - A bearer token is stored as anything other than its SHA-256.
+   - The HTTP server binds 0.0.0.0, or TLS is treated as a reason to listen on every interface.
+   - An expired download is replaced by creating a second invoice.
    - A collaborator pubkey share is marked paid when the keysend did not complete, or the held amount leaves that share out.
    - A paid pass does not record each pubkey collaborator's share of the stems published at that moment.
    - A song with no maker name is listed as human, or stays listed when Include AI songs is off.

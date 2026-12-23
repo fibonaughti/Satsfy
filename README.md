@@ -18,21 +18,27 @@ Satsfy is a local-first stem catalog and a small buyer API. You keep the audio f
 
 The files stay on your machine. The sats are paid to your Lightning wallet. Satsfy records who is owed what. With `--pay-collaborators`, your node sends a collaborator's share on from that same wallet when their destination is a pubkey. A name with no pubkey stays a note in your ledger. Your fee stays in your wallet. On a pass, your share stays in your wallet and a pubkey collaborator is paid from that same invoice.
 
-The art and the payment sit with the artist who runs the node. Satsfy holds no account in the middle.
+The art and the payment sit with the artist who runs the node. Satsfy holds no account in the middle. There is no protocol treasury and no shared funding wallet in this program. Each node is its own wallet.
 
 The repository is public so other people can run it, review it, and send improvements. See [CONTRIBUTING.md](CONTRIBUTING.md). The license is [MIT](LICENSE).
 
 Satsfy does not treat one Lightning invoice as a hold invoice. With `--pay-collaborators`, a destination that is a compressed secp256k1 pubkey is sent with Core Lightning `keysend`. Any other destination stays a ledger note. `inscribe --commit` runs `ord` and stores only the reveal transaction and inscription id that `ord` prints. `zap-verify` checks a NIP-57 receipt’s description hash with SHA-256 and, when NAK is installed, asks NAK to check the secp256k1 signature.
 
-The app is one Python file from the standard library, plus a static buyer page served by `satsfy serve`.
+The app is a few Python modules from the standard library, plus a static buyer page served by `satsfy serve`. `satsfy.py` is the command you run. `catalog.py` holds the SQLite catalog, `lightning.py` talks to Core Lightning, `server.py` is the buyer API, and `cli.py` is the command line.
 
 ## Buyer page
 
-The page from `satsfy serve` is the player for that node. It opens in Listen: the catalog, Pay to play, Get stem, and a pass when this node offers one. Run this node shows the install line, the terminal, the status hash, and the session form.
+The page from `satsfy serve` is the player for that node. It opens in Listen: the catalog, Pay to play, Get stem, and a pass when this node offers one. Run this node shows the install line, the terminal, the status hash, and the session form. The page stays dark. The mark, the primary buttons, and the waveform use Bitcoin orange.
 
 Pay to play is one Lightning invoice for the next preview chunk. Get stem is a second invoice for the whole file.
 
 A pass is off unless you set a price. `--subscription-sats` and `--subscription-days` on `serve` or `node` offer one invoice for that many days of play on this node's published stems. The payment is split across the stems published at that moment, by price, and then by each stem's royalty plan. With `--pay-collaborators`, a pubkey share is sent from that same invoice. A share with no pubkey stays a note. Stems added later are not in that split, and stems on other nodes are not included. Set the price to `0` to leave the pass off.
+
+A paid download, preview chunk, or relay file uses a short-lived bearer link. When that link expires, the buyer page can ask for a new one with the old token or the payment hash. That does not create a second invoice. A pass link can be replaced the same way while the paid window is still open. Replacing it does not add days.
+
+`satsfy peer add` remembers another node. `satsfy peer catalog ID` lists that node's published stems. Buying one through this node creates a relay invoice: the origin price plus this node's fee. Those two amounts are stored in SQLite when the invoice is created. The fee stays here. The origin invoice is paid from this wallet after the buyer pays.
+
+`satsfy nostr-catalog` asks NAK to publish a note of names, prices, and SHA-256. `satsfy nostr-find` reads those notes into the local directory. Neither command sends a file or a key.
 
 Mark a stem with `--maker human`, `--maker ai`, or `--maker hybrid`. If you leave it out, a generator name stored in the file, such as Suno, Udio, or MusicGen, marks the stem AI. No name stays unstated. An unstated stem is not a claim that a person played it. Search starts with Include AI songs turned on. Turn it off and only songs marked human stay listed.
 
@@ -304,7 +310,9 @@ Satsfy hashes file contents and access tokens with SHA-256. The program does not
 
 A download link is a random token from the operating system. The database stores the SHA-256 of that token. The raw token is the bearer secret.
 
-Core Lightning has its own transport encryption. Satsfy does not reimplement that code. A test scans `satsfy.py` and the buyer page and fails if another hash or another curve is added there.
+Core Lightning has its own transport encryption. Satsfy does not reimplement that code. A test scans the Python modules and the buyer page and fails if another hash or another curve is added there.
+
+`satsfy serve` listens on `127.0.0.1` unless you set `--host`. It refuses `0.0.0.0`. `--tls-cert` and `--tls-key` turn on HTTPS for that same bind. They do not open every interface. `--guard-operator` asks for a bearer token from `satsfy token add` before it shows `/api/fees` and `/api/status`. Catalog browsing and paying an invoice stay open, because that is the buyer page. The database stores the SHA-256 of an operator token, not the token.
 
 ## What is and is not implemented
 
@@ -315,7 +323,8 @@ Working in this version:
 - An operator fee kept in this node's wallet
 - Keysend of a collaborator credit when the destination is a compressed pubkey and `--pay-collaborators` is set
 - Relayed sales, including a hold and one full refund when the origin is not paid
-- A public player: pick a stem, pay one Lightning invoice per preview chunk, and pay another for the full file
+- A public player: pick a stem, queue it, pay one Lightning invoice per preview chunk, and pay another for the full file. Your library can replace an expired link without a new invoice. The page stays dark, with Bitcoin orange on the mark, the primary buttons, and the waveform
+- Optional TLS on the address you bind, and an operator token for the fee and status routes
 - An optional pass: one Lightning invoice plays this node's published stems until the pass ends. Price 0 leaves it off. The payment is split across stems published at that moment. With `--pay-collaborators`, a pubkey share is sent from that invoice
 - Maker labels from an artist statement or a generator name stored in the file. No name stays unstated. Turning Include AI songs off lists only songs marked human
 - `satsfy claim` asks NAK to sign a stem's SHA-256. The buyer page shows that key. The claim does not remove a copy from another node
@@ -326,11 +335,10 @@ Working in this version:
 Not in this version:
 
 - Hold-invoice drip streaming. Each preview chunk is its own invoice.
-- A pass that includes stems on other nodes, or stems published after the pass was paid
+- A pass that includes stems on other nodes, or stems published after the pass was paid. Buy another node's stem through the relay. The pass stays on this node's stems.
 - Payouts to a destination that is not a compressed pubkey
 - LND, LNbits, Taproot Assets, ZK proofs, and Nostr direct messages
 - A check that an inscription is in a block
-- TLS. Put a reverse proxy in front if you expose the node.
 - Uploads from the buyer page. Add a stem in the terminal.
 - Zap receipts tied to live-session requests
 

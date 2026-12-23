@@ -176,6 +176,10 @@ class BuyerApiTests(unittest.TestCase):
         self.assertIn(b"not an independent audit", install)
         self.assertIn(b"127.0.0.1", install)
         self.assertIn(b"player-audio", raw)
+        self.assertIn(b'id="player-wave"', raw)
+        self.assertIn(b"Your library", raw)
+        self.assertIn(b"Browse is free.", raw)
+        self.assertEqual(raw.count(b'class="tab-link'), 4)
         status, node, _raw, _kind = self.request("GET", "/api/node")
         self.assertEqual(status, 200)
         self.assertEqual(node["subscription"], {"offered": False, "price_sats": 0, "days": 0})
@@ -213,6 +217,53 @@ class BuyerApiTests(unittest.TestCase):
         self.assertIn("Producer", credits)
         self.assertIn("60 sats", credits)
 
+    def test_buyer_recovers_an_expired_download_without_paying_again(self) -> None:
+        status, invoice, _raw, _kind = self.request("POST", "/api/stems/1/invoice", b"")
+        self.assertEqual(status, 201, invoice)
+        self.mark_paid(invoice["payment_hash"], "200000msat")
+        status, paid, _raw, _kind = self.request("GET", invoice["status_url"])
+        self.assertEqual(paid["status"], "paid")
+        token = paid["download_url"].rsplit("/", 1)[-1]
+        status, _payload, downloaded, _kind = self.request("GET", paid["download_url"])
+        self.assertEqual(downloaded, self.audio.read_bytes())
+        with sqlite3.connect(self.db) as db:
+            db.execute(
+                "UPDATE downloads SET expires_at=1 WHERE token_hash=?",
+                (hashlib.sha256(token.encode()).hexdigest(),),
+            )
+        status, expired, _raw, _kind = self.request("GET", paid["download_url"])
+        self.assertEqual(status, 410, expired)
+        self.assertTrue(expired.get("expired"))
+        self.assertEqual(expired.get("reissue_url"), "/api/downloads/reissue")
+        before = len(json.loads(self.rpc.read_text(encoding="utf-8"))["invoices"])
+        for body in ({"token": token}, {"payment_hash": invoice["payment_hash"]}, {"payment_hash": invoice["payment_hash"]}):
+            status, renewed, _raw, _kind = self.request(
+                "POST", "/api/downloads/reissue",
+                json.dumps(body).encode(),
+                {"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 200, renewed)
+            self.assertTrue(renewed.get("reissued"))
+            self.assertEqual(len(json.loads(self.rpc.read_text(encoding="utf-8"))["invoices"]), before)
+            status, _payload, again, _kind = self.request("GET", renewed["download_url"])
+            self.assertEqual(status, 200)
+            self.assertEqual(again, self.audio.read_bytes())
+            self.assertNotIn(renewed["download_url"].rsplit("/", 1)[-1], self.db.read_text(encoding="utf-8", errors="ignore"))
+        status, missing, _raw, _kind = self.request(
+            "POST", "/api/downloads/reissue",
+            json.dumps({"token": "a" * 32}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 404, missing)
+        status, unpaid, _raw, _kind = self.request("POST", "/api/stems/1/invoice", b"")
+        self.assertEqual(status, 201, unpaid)
+        status, refused, _raw, _kind = self.request(
+            "POST", "/api/downloads/reissue",
+            json.dumps({"payment_hash": unpaid["payment_hash"]}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 409, refused)
+
     def test_paid_preview_chunk_then_finish(self) -> None:
         status, started, _raw, _kind = self.request("POST", "/api/stems/1/stream", b"")
         self.assertEqual(status, 201, started)
@@ -225,6 +276,24 @@ class BuyerApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("audio/mpeg", kind)
         self.assertGreater(len(audio), 100)
+        chunk_token = ready["chunk_url"].rsplit("/", 1)[-1]
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE stream_chunk_downloads SET expires_at=1")
+        status, expired, _raw, _kind = self.request("GET", ready["chunk_url"])
+        self.assertEqual(status, 410, expired)
+        invoices_before = len(json.loads(self.rpc.read_text(encoding="utf-8"))["invoices"])
+        status, renewed, _raw, _kind = self.request(
+            "POST", "/api/stream-chunks/reissue",
+            json.dumps({"token": chunk_token}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200, renewed)
+        self.assertNotEqual(renewed["chunk_url"], ready["chunk_url"])
+        self.assertEqual(len(json.loads(self.rpc.read_text(encoding="utf-8"))["invoices"]), invoices_before)
+        status, _payload, replaced, kind = self.request("GET", renewed["chunk_url"])
+        self.assertEqual(status, 200)
+        self.assertIn("audio/mpeg", kind)
+        self.assertGreater(len(replaced), 100)
         status, nxt, _raw, _kind = self.request("POST", "/api/streams/next", headers={"Authorization": f"Bearer {started['stream_token']}"})
         self.assertEqual(status, 201, nxt)
         self.assertEqual(nxt["chunk_index"], 1)
@@ -259,12 +328,13 @@ class CryptoPolicyTests(unittest.TestCase):
             "hashlib.md5", "hashlib.sha1", "hashlib.sha512", "hashlib.sha3", "hashlib.blake",
             "ed25519", "curve25519", "nacl", "secp256r1", "ripemd",
         )
-        for name in ("satsfy.py", "frontend.js", "index.html"):
+        product = ("satsfy.py", "catalog.py", "lightning.py", "server.py", "cli.py", "frontend.js", "index.html")
+        for name in product:
             text = (root / name).read_text(encoding="utf-8").lower()
             for word in banned:
                 self.assertNotIn(word, text, f"{name} mentions {word}")
-        source = (root / "satsfy.py").read_text(encoding="utf-8")
-        self.assertIn("hashlib.sha256", source)
+        combined = "\n".join((root / name).read_text(encoding="utf-8") for name in product if name.endswith(".py"))
+        self.assertIn("hashlib.sha256", combined)
         readme = (root / "README.md").read_text(encoding="utf-8")
         self.assertIn("SHA-256", readme)
         self.assertIn("secp256k1", readme)
@@ -532,6 +602,10 @@ class NodeFeeTests(unittest.TestCase):
             try:
                 code, output = run("--db", str(relay_db), "peer", "add", origin_base)
                 self.assertEqual(code, 0, output)
+                code, catalog = run("--db", str(relay_db), "peer", "catalog", "1")
+                self.assertEqual(code, 0, catalog)
+                self.assertIn("Velvet Kick", catalog)
+                self.assertIn("200 sats", catalog)
                 status, network, _raw = self.request(relay_base, "GET", "/api/network")
                 self.assertEqual(status, 200, network)
                 self.assertEqual(network["peers"][0]["stems"][0]["name"], "Velvet Kick")
@@ -539,6 +613,9 @@ class NodeFeeTests(unittest.TestCase):
                 self.assertEqual(status, 201, invoice)
                 self.assertEqual(invoice["amount_sats"], 207)
                 self.assertEqual(invoice["operator_fee_sats"], 7)
+                with sqlite3.connect(relay_db) as conn:
+                    split = conn.execute("SELECT origin_msat, fee_msat FROM relay_splits").fetchone()
+                self.assertEqual(tuple(split), (200_000, 7_000))
                 state = json.loads(relay_rpc.read_text(encoding="utf-8"))
                 relay_invoice = next(row for row in state["invoices"] if row["payment_hash"] == invoice["payment_hash"])
                 relay_invoice["status"] = "paid"
@@ -551,6 +628,19 @@ class NodeFeeTests(unittest.TestCase):
                 status, _payload, downloaded = self.request(relay_base, "GET", paid["download_url"])
                 self.assertEqual(status, 200)
                 self.assertEqual(downloaded, audio.read_bytes())
+                relay_token = paid["download_url"].rsplit("/", 1)[-1]
+                with sqlite3.connect(relay_db) as conn:
+                    conn.execute("UPDATE relay_downloads SET expires_at=1")
+                status, expired, _raw = self.request(relay_base, "GET", paid["download_url"])
+                self.assertEqual(status, 410, expired)
+                pays_before = len(json.loads(relay_rpc.read_text(encoding="utf-8"))["pays"])
+                status, renewed, _raw = self.request(
+                    relay_base, "POST", "/api/relay-downloads/reissue", json.dumps({"token": relay_token}).encode(),
+                )
+                self.assertEqual(status, 200, renewed)
+                self.assertEqual(len(json.loads(relay_rpc.read_text(encoding="utf-8"))["pays"]), pays_before)
+                status, _payload, replaced = self.request(relay_base, "GET", renewed["download_url"])
+                self.assertEqual(replaced, audio.read_bytes())
                 code, fees = run("--db", str(relay_db), "fees")
                 self.assertIn("Relay fees:   7 sats", fees)
                 code, credits = run("--db", str(origin_db), "credits")
@@ -993,6 +1083,37 @@ class SubscriptionTests(unittest.TestCase):
         status, stale, _raw = self.request("GET", f"/api/passes/play/1/{token}")
         self.assertEqual(status, 403, stale)
 
+    def test_pass_token_can_be_replaced_without_extending_it(self) -> None:
+        status, invoice, _raw = self.request("POST", "/api/subscribe", b"")
+        self.assertEqual(status, 201, invoice)
+        self.mark_paid(invoice["payment_hash"])
+        status, paid, _raw = self.request("GET", invoice["status_url"])
+        token = paid["token"]
+        expires = paid["expires_at"]
+        before = len(json.loads(self.rpc.read_text(encoding="utf-8"))["invoices"])
+        status, renewed, _raw = self.request(
+            "POST", "/api/passes/reissue",
+            json.dumps({"token": token}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200, renewed)
+        self.assertNotEqual(renewed["token"], token)
+        self.assertEqual(renewed["expires_at"], expires)
+        self.assertEqual(len(json.loads(self.rpc.read_text(encoding="utf-8"))["invoices"]), before)
+        self.assertNotIn(renewed["token"], self.db.read_text(encoding="utf-8", errors="ignore"))
+        status, _payload, audio = self.request("GET", f"/api/passes/play/1/{renewed['token']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(audio, self.audio.read_bytes())
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE passes SET expires_at=1 WHERE payment_hash=?", (invoice["payment_hash"],))
+        status, ended, _raw = self.request(
+            "POST", "/api/passes/reissue",
+            json.dumps({"payment_hash": invoice["payment_hash"]}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 409, ended)
+        self.assertNotIn("token", ended)
+
 
 class MoneyTests(unittest.TestCase):
     def test_public_url_accepts_https_and_loopback_only(self) -> None:
@@ -1259,6 +1380,160 @@ class MoneyTests(unittest.TestCase):
                     os.environ.pop("NOSTR_SECRET_KEY", None)
                 else:
                     os.environ["NOSTR_SECRET_KEY"] = saved
+
+
+class ServeHardeningTests(unittest.TestCase):
+    def test_refuses_every_interface_and_speaks_tls_on_loopback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, rpc = root / "satsfy.sqlite3", root / "lightning.json"
+            refused = satsfy.build_parser().parse_args([
+                "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+                "serve", "--host", "0.0.0.0", "--port", "0",
+            ])
+            with self.assertRaises(satsfy.SatsfyError) as caught:
+                satsfy.make_server(refused)
+            self.assertIn("every interface", str(caught.exception))
+            import shutil
+            import ssl
+            import subprocess
+            openssl = shutil.which("openssl")
+            self.assertIsNotNone(openssl)
+            cert, key = root / "cert.pem", root / "key.pem"
+            subprocess.run(
+                [openssl, "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key), "-out", str(cert),
+                 "-days", "1", "-nodes", "-subj", "/CN=localhost"],
+                check=True, capture_output=True, timeout=30,
+            )
+            args = satsfy.build_parser().parse_args([
+                "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+                "serve", "--host", "127.0.0.1", "--port", "0",
+                "--tls-cert", str(cert), "--tls-key", str(key),
+            ])
+            httpd = satsfy.make_server(args)
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                context = ssl.create_default_context()
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                port = httpd.server_address[1]
+                with urllib.request.urlopen(f"https://127.0.0.1:{port}/api/node", context=context, timeout=10) as response:
+                    body = json.loads(response.read().decode())
+                self.assertEqual(body["software"], "satsfy")
+                self.assertEqual(response.status, 200)
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=3)
+                httpd.server_close()
+
+    def test_operator_token_guards_fees_and_stores_only_the_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, rpc = root / "satsfy.sqlite3", root / "lightning.json"
+            code, output = run("--db", str(db), "token", "add", "--label", "laptop")
+            self.assertEqual(code, 0, output)
+            token = output.strip().splitlines()[-1]
+            self.assertGreaterEqual(len(token), 32)
+            stored = sqlite3.connect(db).execute("SELECT token_hash, scope FROM api_tokens").fetchone()
+            self.assertEqual(stored[0], hashlib.sha256(token.encode()).hexdigest())
+            self.assertEqual(stored[1], "operator")
+            self.assertNotIn(token, Path(db).read_text(encoding="utf-8", errors="ignore"))
+            code, listed = run("--db", str(db), "token", "list")
+            self.assertIn("laptop", listed)
+            self.assertNotIn(token, listed)
+            args = satsfy.build_parser().parse_args([
+                "--db", str(db), "--lightning-cli", str(FAKE_CLI), "--rpc-file", str(rpc),
+                "serve", "--port", "0", "--guard-operator",
+            ])
+            httpd = satsfy.make_server(args)
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    urllib.request.urlopen(base + "/api/fees", timeout=10)
+                self.assertEqual(denied.exception.code, 401)
+                request = urllib.request.Request(base + "/api/fees", headers={"Authorization": f"Bearer {token}"})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    body = json.loads(response.read().decode())
+                self.assertIn("total_msat", body)
+                open_catalog = urllib.request.urlopen(base + "/api/stems", timeout=10)
+                self.assertEqual(open_catalog.status, 200)
+                open_catalog.close()
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=3)
+                httpd.server_close()
+            code, revoked = run("--db", str(db), "token", "revoke", "laptop")
+            self.assertEqual(code, 0, revoked)
+            self.assertIsNone(sqlite3.connect(db).execute("SELECT token_hash FROM api_tokens").fetchone())
+
+    def test_nostr_catalog_round_trip_stores_names_not_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "satsfy.sqlite3"
+            audio = root / "tone.wav"
+            write_wav(audio)
+            code, output = run("--db", str(db), "add", str(audio), "--name", "Harbor Tone", "--price", "15", "--maker", "human", "--publish")
+            self.assertEqual(code, 0, output)
+            nak = root / "nak"
+            argv_file = root / "argv.txt"
+            event = {
+                "kind": 1,
+                "pubkey": "ab" * 32,
+                "content": json.dumps({
+                    "satsfy": "catalog",
+                    "stems": [{
+                        "id": 9,
+                        "name": "Remote Tone",
+                        "price_sats": 12,
+                        "sha256": "cd" * 32,
+                        "maker": "human",
+                    }],
+                }, separators=(",", ":")),
+                "tags": [["t", "satsfy-catalog"]],
+            }
+            event_path = root / "event.json"
+            event_path.write_text(json.dumps(event), encoding="utf-8")
+            nak.write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' \"$@\" > \"$NAK_ARGV\"\n"
+                "if [ \"$1\" = req ]; then\n"
+                "  cat \"$NAK_EVENT\"\n"
+                "  printf '\\n'\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            nak.chmod(0o755)
+            secret = "nsec-test-do-not-print"
+            saved = os.environ.get("NOSTR_SECRET_KEY")
+            os.environ["NOSTR_SECRET_KEY"] = secret
+            os.environ["NAK_ARGV"] = str(argv_file)
+            os.environ["NAK_EVENT"] = str(event_path)
+            try:
+                code, output = run("--db", str(db), "nostr-catalog", "--nak", str(nak), "--relay", "wss://relay.example")
+                self.assertEqual(code, 0, output)
+                recorded = argv_file.read_text(encoding="utf-8")
+                self.assertNotIn(secret, recorded)
+                self.assertNotIn(str(audio), recorded)
+                self.assertIn("satsfy-catalog", recorded)
+                self.assertIn("Harbor Tone", recorded)
+                code, found = run("--db", str(db), "nostr-find", "--nak", str(nak), "--relay", "wss://relay.example")
+                self.assertEqual(code, 0, found)
+                self.assertIn("Saved 1 catalog row", found)
+                code, listed = run("--db", str(db), "directory")
+                self.assertEqual(code, 0, listed)
+                self.assertIn("Remote Tone", listed)
+                self.assertNotIn(secret, listed)
+            finally:
+                if saved is None:
+                    os.environ.pop("NOSTR_SECRET_KEY", None)
+                else:
+                    os.environ["NOSTR_SECRET_KEY"] = saved
+                os.environ.pop("NAK_ARGV", None)
+                os.environ.pop("NAK_EVENT", None)
 
 
 if __name__ == "__main__":

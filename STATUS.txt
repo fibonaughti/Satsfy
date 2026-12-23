@@ -38,7 +38,7 @@ Anyone can read the repository and run:
 
 The tests use a fake lightning-cli. They do not prove a live channel or
 a mainnet payment. CryptoPolicyTests rejects other hashes and other
-curves in satsfy.py and the buyer page.
+curves in the Python modules and the buyer page.
 
 No independent audit firm has signed this release. A passing test run
 is not that signature.
@@ -56,6 +56,7 @@ SECURITY UPDATES
 - 2026-12-17 | download-token | A paid download link is a random bearer token. The database stores only its SHA-256.
 - 2026-12-17 | amount-parse | A Core Lightning amount such as 200000msat is accepted as a paid invoice.
 - 2026-12-17 | pass-token | A pass play link is a random bearer token. The database stores only its SHA-256.
+- 2026-12-23 | download-reissue | An expired download link can be replaced from that same payment. The new link is another random token. The database stores only its SHA-256. No second invoice is created.
 
 APP UPGRADES
 
