@@ -4,7 +4,7 @@ Repository: https://github.com/fibonaughti/Satsfy
 License: MIT. Copyright 2026 Fibonaughti.
 
 WHAT IT IS
-Satsfy is a local stem catalog. The person keeps the audio files, sets the price, and asks Core Lightning for a normal BOLT11 invoice. A paid invoice releases a short-lived download. The buyer page can also play a preview one chunk at a time, or play this node's published stems for a set number of days when a pass is turned on.
+Satsfy is a local stem catalog. The person keeps the audio files and the Lightning wallet. A buyer pays that wallet. Satsfy records the split, and the node can send a collaborator's share on from those same sats when the destination is a pubkey. Satsfy holds no account in the middle. A paid invoice releases a short-lived download. The buyer page can also play a preview one chunk at a time, or play this node's published stems for a set number of days when a pass is turned on. A pass stays in the node's wallet.
 
 The program is one Python file from the standard library, plus a static buyer page. Hashes in Satsfy are SHA-256. Invoice signatures stay in Core Lightning. Nostr signatures stay in NAK. Both of those tools use secp256k1. Do not add another hash or another curve.
 

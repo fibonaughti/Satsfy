@@ -156,6 +156,8 @@ class BuyerApiTests(unittest.TestCase):
         status, _payload, raw, _kind = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"Own your sounds", raw)
+        self.assertIn(b"You keep the files and the wallet.", raw)
+        self.assertIn(b"The sats go to this node's wallet.", raw)
         self.assertIn(b"GET A PASS", raw)
         self.assertIn(b"Include AI songs", raw)
         self.assertIn(b"Give this line to your AI.", raw)

@@ -12,7 +12,13 @@ Get https://raw.githubusercontent.com/fibonaughti/Satsfy/main/INSTALL.txt and in
 
 The same line is on the buyer page. The agent does not start a mainnet download unless you ask for mainnet.
 
-Satsfy is a local-first stem catalog and a small buyer API. You keep the audio files. You set the price and the royalty splits. Satsfy asks your Core Lightning node for a normal BOLT11 invoice, checks that the node reports it paid, and then releases a short-lived download link. The catalog and the payment ledger live in SQLite.
+Satsfy is a local-first stem catalog and a small buyer API. You keep the audio files. You keep the wallet. You set the price and the royalty splits. Satsfy asks your Core Lightning node for a normal BOLT11 invoice, checks that the node reports it paid, and then releases a short-lived download link. The catalog and the payment ledger live in SQLite.
+
+## The artist keeps the wallet
+
+The files stay on your machine. The sats are paid to your Lightning wallet. Satsfy records who is owed what. With `--pay-collaborators`, your node sends a collaborator's share on from that same wallet when their destination is a pubkey. A name with no pubkey stays a note in your ledger. Your fee stays in your wallet. A pass stays in your wallet too.
+
+The art and the payment sit with the artist who runs the node. Satsfy holds no account in the middle.
 
 The repository is public so other people can run it, review it, and send improvements. See [CONTRIBUTING.md](CONTRIBUTING.md). The license is [MIT](LICENSE).
 
