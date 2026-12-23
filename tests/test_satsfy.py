@@ -167,6 +167,7 @@ class BuyerApiTests(unittest.TestCase):
         self.assertIn("text/plain", install_type)
         self.assertEqual(install, (Path(satsfy.__file__).resolve().parent / "INSTALL.txt").read_bytes())
         self.assertIn(b"Do not start Bitcoin mainnet", install)
+        self.assertIn(b"Do not ask where to put the checkout.", install)
         self.assertIn(b"127.0.0.1", install)
         self.assertIn(b"player-audio", raw)
         status, node, _raw, _kind = self.request("GET", "/api/node")

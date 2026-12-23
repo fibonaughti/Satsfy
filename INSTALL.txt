@@ -21,7 +21,6 @@ DO NOT
 - Do not claim the tests are an audit. STATUS.txt has no separate signature.
 
 ASK, THEN WAIT, BEFORE EACH OF THESE
-- Cloning into a directory
 - Installing Bitcoin Core or Core Lightning
 - Creating a wallet, mining regtest blocks, or opening a channel
 - Publishing a stem, setting a price, or turning on a pass
@@ -30,12 +29,17 @@ ASK, THEN WAIT, BEFORE EACH OF THESE
 - Paying an invoice
 
 STEPS
+Do not ask where to put the checkout. Put it in a folder named satsfy in the home directory. The first question comes after the page is open: "Do you have a stem to add, or do you want to look around first?"
+
 1. Check python3 --version. Satsfy needs Python 3.9 or newer. If it is missing, tell the person and stop.
-2. Ask where to put the checkout. The default is a folder named satsfy in their home directory. Clone https://github.com/fibonaughti/Satsfy only after they agree.
+2. Use ~/satsfy.
+   If that folder is already a checkout of https://github.com/fibonaughti/Satsfy, use it.
+   If that folder does not exist, clone the repository there. Do not ask first.
+   If that folder exists and is not this repository, then ask where to put it.
 3. From that directory, run: python3 satsfy.py --help
 4. Start the catalog on loopback: python3 satsfy.py serve
-   It listens at http://127.0.0.1:8000. Open that page. With no stems yet, say so. The page is the player for this computer.
-5. Walk them through one stem they already have. Ask for the file path, the price in sats, and the owner name. Then run:
+   It listens at http://127.0.0.1:8000. Open that page. With no stems yet, say so. The page is the player for this computer. Then ask the first question.
+5. If they have a stem, ask for the file path, the price in sats, and the owner name. Then run:
    python3 satsfy.py add PATH --price SATS --owner "NAME" --publish
    Optional: --maker human, --maker ai, or --maker hybrid. If they omit it, a generator name in the file such as Suno, Udio, or MusicGen marks the stem AI. No name stays unstated. An unstated stem is not proof a person played it.
 6. Reload http://127.0.0.1:8000. Show them the stem, Include AI songs, Pay to play, and Get stem.
