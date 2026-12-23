@@ -66,5 +66,6 @@ APP UPGRADES
 - 87a57e3 | 2026-12-17 | Phone layout, Nostr relay status, and this status file.
 - 2760aea | 2026-12-17 | Public player for this node. One invoice per preview chunk, another for the file, and an optional pass that plays published stems until it ends. A generator name can mark a stem AI. Search can hide AI and hybrid songs.
 - 5297419 | 2026-12-17 | Install line for a coding agent. The agent follows INSTALL.txt, stays on loopback, and asks before Lightning.
+- b272ca4 | 2026-12-23 | Listen and Run this node. A paid pass splits once across published stems and can keysend a pubkey share. A failed keysend is held. Include AI off lists only songs marked human. satsfy claim asks NAK to sign the file hash.
 
 GET /api/status returns these same security updates and app upgrades.
