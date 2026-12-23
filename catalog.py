@@ -289,6 +289,8 @@ def connect(db_path: Path) -> sqlite3.Connection:
         db.execute("ALTER TABLE stems ADD COLUMN maker TEXT NOT NULL DEFAULT 'undeclared'")
     if "maker_detail" not in columns:
         db.execute("ALTER TABLE stems ADD COLUMN maker_detail TEXT NOT NULL DEFAULT ''")
+    if "genre" not in columns:
+        db.execute("ALTER TABLE stems ADD COLUMN genre TEXT NOT NULL DEFAULT 'Other'")
     session_columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
     if "access_hash" not in session_columns:
         db.execute("ALTER TABLE sessions ADD COLUMN access_hash TEXT")
@@ -363,6 +365,7 @@ def format_amount(msat: int) -> str:
     return f"{msat / 1000:.3f} sats"
 
 _MAKERS = {"human", "ai", "hybrid", "undeclared"}
+GENRES = ("EDM", "Rock", "Pop", "Jazz", "Other")
 
 _GENERATOR_PATTERNS = (
     (re.compile(r"(?<![a-z])suno(?![a-z])"), "Suno"),
@@ -414,10 +417,19 @@ def resolve_maker(declared: str | None, marks: list[str]) -> tuple[str, str]:
         return "ai", evidence
     return "undeclared", ""
 
+def normalize_genre(value: str | None) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "Other"
+    for name in GENRES:
+        if text.lower() == name.lower():
+            return name
+    raise SatsfyError("Genre must be EDM, Rock, Pop, Jazz, or Other.")
+
 def create_stem(db: sqlite3.Connection, path: Path, name: str, price: int,
                 owner: str, split_spec: str | None, parent_id: int | None = None,
                 license_text: str = "Personal use only; contact artist for licensing.", published: bool = False,
-                maker: str = "undeclared", maker_detail: str = "") -> int:
+                maker: str = "undeclared", maker_detail: str = "", genre: str = "Other") -> int:
     path = path.expanduser().resolve()
     if not path.is_file():
         raise SatsfyError(f"Audio file does not exist: {path}")
@@ -430,9 +442,10 @@ def create_stem(db: sqlite3.Connection, path: Path, name: str, price: int,
     if parent_id is not None:
         get_stem(db, parent_id)
     entries = parse_splits(split_spec or f"{owner}=100")
+    genre = normalize_genre(genre)
     cur = db.execute(
-        "INSERT INTO stems(name,path,sha256,price_sats,published,license,owner,parent_id,created_at,maker,maker_detail) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (name.strip(), str(path), digest_file(path), price, int(published), license_text, owner.strip(), parent_id, now(), maker, maker_detail[:240]),
+        "INSERT INTO stems(name,path,sha256,price_sats,published,license,owner,parent_id,created_at,maker,maker_detail,genre) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (name.strip(), str(path), digest_file(path), price, int(published), license_text, owner.strip(), parent_id, now(), maker, maker_detail[:240], genre),
     )
     stem_id = int(cur.lastrowid)
     save_splits(db, stem_id, entries)
@@ -469,7 +482,7 @@ def public_stem(row: sqlite3.Row, fee: int) -> dict[str, Any]:
     return data
 
 def published_stem_views(db: sqlite3.Connection, fee: int) -> list[dict[str, Any]]:
-    rows = db.execute("SELECT id,name,price_sats,sha256,license,owner,maker,maker_detail FROM stems WHERE published=1 ORDER BY id").fetchall()
+    rows = db.execute("SELECT id,name,price_sats,sha256,license,owner,maker,maker_detail,genre FROM stems WHERE published=1 ORDER BY id").fetchall()
     claims = {int(item["stem_id"]): item for item in db.execute("SELECT stem_id,sha256,pubkey FROM claims")}
     views = []
     for row in rows:

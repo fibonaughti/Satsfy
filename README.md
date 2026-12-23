@@ -1,6 +1,6 @@
 # Satsfy
 
-**Own your sounds like sats.**
+**Own your sounds. Stream for sats.**
 
 ## Give this line to your AI
 
@@ -28,9 +28,9 @@ The app is a few Python modules from the standard library, plus a static buyer p
 
 ## Buyer page
 
-The page from `satsfy serve` is the player for that node. It opens in Listen: the catalog, Pay to play, Get stem, and a pass when this node offers one. Run this node shows the install line, the terminal, the status hash, and the session form. The page stays dark. The mark, the primary buttons, and the waveform use Bitcoin orange.
+The page from `satsfy serve` is the player for that node. It opens in Listen: songs, Pay to play, and a pass when this node offers one. The filters are EDM, Rock, Pop, Jazz, and Other. Include AI songs stays on that row. Run this node shows the install line, the terminal, the status hash, and the session form. The page stays dark. The mark, the primary buttons, and the waveform use Bitcoin orange.
 
-Pay to play is one Lightning invoice for the next preview chunk. Get stem is a second invoice for the whole file.
+Pay to play is one Lightning invoice for the next part of the song. The dialog shows that invoice as text and as a QR code a Lightning wallet can scan. The listen page does not offer a separate file purchase.
 
 A pass is off unless you set a price. `--subscription-sats` and `--subscription-days` on `serve` or `node` offer one invoice for that many days of play on this node's published stems. The payment is split across the stems published at that moment, by price, and then by each stem's royalty plan. With `--pay-collaborators`, a pubkey share is sent from that same invoice. A share with no pubkey stays a note. Stems added later are not in that split, and stems on other nodes are not included. Set the price to `0` to leave the pass off.
 
@@ -323,7 +323,7 @@ Working in this version:
 - An operator fee kept in this node's wallet
 - Keysend of a collaborator credit when the destination is a compressed pubkey and `--pay-collaborators` is set
 - Relayed sales, including a hold and one full refund when the origin is not paid
-- A public player: pick a stem, queue it, pay one Lightning invoice per preview chunk, and pay another for the full file. Your library can replace an expired link without a new invoice. The page stays dark, with Bitcoin orange on the mark, the primary buttons, and the waveform
+- A public player: pick a song, queue it, and pay one Lightning invoice per preview chunk. Genres are EDM, Rock, Pop, Jazz, and Other. Your library can replace an expired link without a new invoice. The page stays dark, with Bitcoin orange on the mark, the primary buttons, and the waveform
 - Optional TLS on the address you bind, and an operator token for the fee and status routes
 - An optional pass: one Lightning invoice plays this node's published stems until the pass ends. Price 0 leaves it off. The payment is split across stems published at that moment. With `--pay-collaborators`, a pubkey share is sent from that invoice
 - Maker labels from an artist statement or a generator name stored in the file. No name stays unstated. Turning Include AI songs off lists only songs marked human

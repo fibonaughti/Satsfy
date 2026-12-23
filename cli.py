@@ -34,7 +34,7 @@ def command_add(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     path = Path(args.path)
     name = args.name or path.stem.replace("_", " ").replace("-", " ")
     maker, detail = resolve_maker(getattr(args, "maker", None), generator_marks(path))
-    stem_id = create_stem(db, path, name, args.price, args.owner, args.splits, license_text=args.license, published=args.publish, maker=maker, maker_detail=detail)
+    stem_id = create_stem(db, path, name, args.price, args.owner, args.splits, license_text=args.license, published=args.publish, maker=maker, maker_detail=detail, genre=normalize_genre(getattr(args, "genre", None)))
     print(f"Added stem #{stem_id}: {name}")
     print(f"SHA-256: {get_stem(db, stem_id)['sha256']}")
     print(f"Maker: {maker}. {detail}".rstrip())
@@ -66,6 +66,7 @@ def command_show(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     print(f"  Price: {stem['price_sats']} sats (invoice amount; no invoice created yet)")
     print(f"  Marketplace: {'published' if stem['published'] else 'private'}")
     print(f"  License: {stem['license']}")
+    print(f"  Genre: {stem['genre'] if 'genre' in stem.keys() and stem['genre'] else 'Other'}")
     print(f"  Maker: {stem['maker'] if 'maker' in stem.keys() else 'undeclared'}")
     if stem["maker_detail"] if "maker_detail" in stem.keys() else "":
         print(f"  Maker note: {stem['maker_detail']}")
@@ -86,6 +87,13 @@ def command_set_splits(args: argparse.Namespace, db: sqlite3.Connection) -> None
     entries = parse_splits(args.shares)
     save_splits(db, args.id, entries)
     print(f"Saved {len(entries)} royalty shares for stem #{args.id}; total 100.00%.")
+
+def command_genre(args: argparse.Namespace, db: sqlite3.Connection) -> None:
+    stem = get_stem(db, args.id)
+    genre = normalize_genre(args.genre)
+    with db:
+        db.execute("UPDATE stems SET genre=? WHERE id=?", (genre, stem["id"]))
+    print(f"{stem['name']} is {genre}.")
 
 def command_publish(args: argparse.Namespace, db: sqlite3.Connection) -> None:
     stem = get_stem(db, args.id)
@@ -723,6 +731,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--owner", default="Artist"); add.add_argument("--splits", help="e.g. Artist=70,Producer=20,Engineer=10")
     add.add_argument("--license", default="Personal use only; contact artist for licensing."); add.add_argument("--publish", action="store_true", help="Make this stem visible through the marketplace API")
     add.add_argument("--maker", choices=("human", "ai", "hybrid"), help="Who made the stem. Omit this to use a generator name found in the file, or leave it unstated.")
+    add.add_argument("--genre", default="Other", help="EDM, Rock, Pop, Jazz, or Other")
     add.set_defaults(func=command_add)
     derive = sub.add_parser("derive", help="Add a derivative file linked to its source stem")
     derive.add_argument("from_id", type=int); derive.add_argument("path"); derive.add_argument("--name"); derive.add_argument("--price", type=int, required=True)
@@ -733,6 +742,10 @@ def build_parser() -> argparse.ArgumentParser:
     show = sub.add_parser("show", help="Show a stem, splits, hash, and lineage"); show.add_argument("id", type=int); show.set_defaults(func=command_show)
     splits = sub.add_parser("set-splits", help="Replace a stem's royalty splits; percentages must total 100")
     splits.add_argument("id", type=int); splits.add_argument("shares"); splits.set_defaults(func=command_set_splits)
+    genre = sub.add_parser("genre", help="Set a song's genre: EDM, Rock, Pop, Jazz, or Other")
+    genre.add_argument("id", type=int)
+    genre.add_argument("genre")
+    genre.set_defaults(func=command_genre)
     publish = sub.add_parser("publish", help="Publish a stem in the local marketplace API")
     publish.add_argument("id", type=int); publish.set_defaults(func=command_publish, state="publish")
     unpublish = sub.add_parser("unpublish", help="Remove a stem from the local marketplace API")
