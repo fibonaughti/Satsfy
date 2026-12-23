@@ -27,9 +27,10 @@ ASK, THEN WAIT, BEFORE EACH OF THESE
 - Binding a public port
 - Creating a Nostr key
 - Paying an invoice
+- Changing the code, or opening a pull request
 
 STEPS
-Do not ask where to put the checkout. Put it in a folder named satsfy in the home directory. The first question comes after the page is open: "Do you have a stem to add, or do you want to look around first?"
+Do not ask where to put the checkout. Put it in a folder named satsfy in the home directory. The first question comes after the page is open: "Do you have a stem to add, do you want to look around first, or should I scan this checkout for faults and suggest upgrades?"
 
 1. Check python3 --version. Satsfy needs Python 3.9 or newer. If it is missing, tell the person and stop.
 2. Use ~/satsfy.
@@ -47,5 +48,21 @@ Do not ask where to put the checkout. Put it in a folder named satsfy in the hom
 8. Ask if they want real invoices now. If they say yes, follow the README section "First regtest node". Prefer regtest or signet. Keep RPC on loopback. Do not start mainnet.
 9. Point them at STATUS.txt in the checkout and at GET /api/status once the server is up. Say the tests use a fake lightning-cli and are not an independent audit.
 
+SECURITY CHECK
+Offer the scan in the first question. Run it only after the person says yes. Then do these checks without another question, and do not edit the code.
+
+1. From the checkout, run: python3 -m unittest discover -s tests
+   Report how many tests passed or the first failure.
+2. Read satsfy.py, frontend.js, index.html, and this file. Suggest an upgrade when you find any of these:
+   - The HTTP server, bitcoind RPC, or Core Lightning RPC listens beyond 127.0.0.1, localhost, or ::1.
+   - A secret, RPC password, wallet seed, or Nostr key is printed, committed, or stored in the checkout.
+   - A hash other than SHA-256, or a signature scheme other than secp256k1 through Core Lightning or NAK.
+   - A paid amount is accepted without checking it against the invoice.
+   - A bearer token is stored as anything other than its SHA-256.
+   - A collaborator pubkey share is marked paid when the keysend did not complete, or a pass payment is split to collaborators.
+3. For each fault, name the file and the change you suggest. If a check is clean, say so.
+4. Say this in the summary: the tests and this scan are not an independent audit, and STATUS.txt has no separate signature.
+5. Stop. Wait for the person to ask before you change code or open a pull request.
+
 DONE WHEN
-The buyer page is open on loopback, the person knows how to add a stem, and they have decided whether to connect Lightning. Stop there and ask what they want next.
+The buyer page is open on loopback, the person knows how to add a stem, and they have decided whether to connect Lightning. Offer the security check if they have not answered it. Stop there and ask what they want next.

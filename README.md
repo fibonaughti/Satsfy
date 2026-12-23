@@ -10,7 +10,7 @@ Copy this into a coding agent. It reads the install file, sets Satsfy up on that
 Get https://raw.githubusercontent.com/fibonaughti/Satsfy/main/INSTALL.txt and install Satsfy for me. Walk me through it.
 ```
 
-The same line is on the buyer page. The agent does not start a mainnet download unless you ask for mainnet.
+The same line is on the buyer page. The agent does not start a mainnet download unless you ask for mainnet. After the page is open it can scan the checkout for faults and suggest upgrades. That scan runs only if you ask, and it is not an audit.
 
 Satsfy is a local-first stem catalog and a small buyer API. You keep the audio files. You keep the wallet. You set the price and the royalty splits. Satsfy asks your Core Lightning node for a normal BOLT11 invoice, checks that the node reports it paid, and then releases a short-lived download link. The catalog and the payment ledger live in SQLite.
 
